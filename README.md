@@ -73,13 +73,13 @@ Webhook secrets are retrieved after sign-in through `/api/account/webhook-secret
 
 ## Heroku
 
-Heroku CLI login was verified during the build. Nothing has been deployed or provisioned automatically.
+Deployment target: [zpay-shield-prod](https://zpay-shield-prod-fdf8fa8abb54.herokuapp.com), backed by its own Heroku Postgres database. The Basic web dyno is approximately $7/month and Essential-0 Postgres is $5/month, prorated by Heroku. The deployment remains testnet-only.
 
 Use the Python buildpack and a durable Postgres database. This repository also contains `package.json` only for optional contract compilation; do not select the Node buildpack for the application.
 
 ```bash
-heroku buildpacks:set heroku/python --app YOUR_APP
-heroku config:set APP_URL=https://YOUR_APP.herokuapp.com SECURE_COOKIES=true --app YOUR_APP
+heroku buildpacks:set heroku/python --app zpay-shield-prod
+heroku config:set APP_URL=https://zpay-shield-prod-fdf8fa8abb54.herokuapp.com SECURE_COOKIES=true --app zpay-shield-prod
 ```
 
 Heroku provides `$PORT`; the `Procfile` uses it. The app refuses Heroku startup with SQLite, because a dyno's filesystem is ephemeral. `DATABASE_URL` accepts Heroku's Postgres URL. `.python-version` pins Python 3.13 for deployment. Set `ESCROW_CONTRACT_ADDRESS` after deploying the contract; initial drafts and instant checkout can run before that.
