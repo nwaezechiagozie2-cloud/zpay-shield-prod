@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Crypto checkout with stablecoin escrow, buyer protection, and non-custodial settlement.">
+  <title>ZPay Shield — Protected crypto checkout</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="header"><div class="header-inner">
+    <a href="/" class="brand" data-nav><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2.5L27 6.8V15.4C27 22.3 22.3 27.6 16 29.8C9.7 27.6 5 22.3 5 15.4V6.8L16 2.5Z"/><path d="M11.5 11.2H20.5L12 20.8H20.8M16 8.5V11.2M16 20.8V23.5"/></svg><span>ZPay Shield</span></a>
+    <nav aria-label="Primary"><a href="/#create-link" data-nav>Create link</a><a href="/#orders" data-nav>Orders</a><a href="/#settlements" data-nav>Settlements</a></nav>
+    <button id="wallet-button" class="button primary small">Connect wallet</button>
+  </div></header>
+  <div class="network-strip"><span class="network-dot"></span> Ethereum Sepolia <span class="strip-divider">/</span> NEAR testnet settlement <span class="test-badge">TESTNET</span></div>
+  <main id="app" class="container" aria-live="polite"><div class="loading">Loading your workspace…</div></main>
+  <footer class="footer"><div class="container footer-inner"><span>ZPay Shield · Crypto checkout with buyer protection</span><span>Funds stay in your wallet or the escrow contract</span></div></footer>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="action-dialog"><form method="dialog"><h2 id="dialog-title"></h2><div id="dialog-content"></div><div class="dialog-buttons"><button class="button secondary" value="cancel">Cancel</button><button class="button primary" id="dialog-confirm" value="confirm">Continue in wallet</button></div></form></dialog>
+</body>
+</html>

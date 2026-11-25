@@ -1,0 +1,11 @@
+zpay-shield-main/
+.venv/
+node_modules/
+var/
+tests/
+contracts/
+scripts/
+package.json
+package-lock.json
+requirements-dev.txt
+.pytest_cache/

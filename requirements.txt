@@ -1,0 +1,10 @@
+fastapi==0.118.2
+uvicorn==0.37.0
+httpx==0.28.1
+SQLAlchemy==2.0.43
+pydantic==2.12.5
+python-dotenv==1.1.1
+eth-account==0.13.7
+eth-abi==5.2.0
+psycopg[binary]==3.3.9
+qrcode==8.2

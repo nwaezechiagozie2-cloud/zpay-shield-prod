@@ -1,0 +1,6 @@
+{
+  "name": "zpay-shield-escrow-contracts",
+  "private": true,
+  "scripts": { "compile": "node scripts/compile-contracts.cjs", "check:frontend": "node --check static/app.js" },
+  "devDependencies": { "solc": "0.8.30" }
+}

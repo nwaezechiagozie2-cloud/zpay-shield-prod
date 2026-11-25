@@ -1,0 +1,75 @@
+# Product Requirements Document (PRD): ZPay Shield — Phase 2 Upgrades
+**Version:** 2.0 (Post-Hackathon Roadmap)
+**Status:** Draft / Milestone Proposal
+
+---
+
+## 1. Executive Summary & Problem Statement
+ZPay Shield currently enables instant, non-custodial cross-chain payments that settle privately into a merchant’s Shielded Zcash Unified Address (`u1...`) via cross-chain intents. However, two major friction points prevent mainstream commercial adoption:
+1. **Irreversibility & Low Trust Between Strangers:** Instant crypto transfers are irreversible. Buyers are hesitant to pay unfamiliar merchants or freelancers upfront for high-value orders, physical goods, or milestone work because there is no refund protection if the merchant fails to deliver. Additionally, holding volatile ZEC during multi-day delivery windows exposes merchants to exchange-rate risk.
+2. **Crypto Onboarding & Offboarding Friction:** Everyday buyers often hold fiat currency rather than crypto, and merchants frequently need to convert earned funds back into local fiat to cover operating expenses without jumping across multiple external exchanges.
+
+**Objective:** Upgrade ZPay Shield from an instant payment link tool into a complete commercial checkout gateway by adding **(1) Conditional Cross-Chain Escrow** and **(2) Integrated Fiat On-Ramp & Off-Ramp Rails**.
+
+---
+
+## 2. Target Users & Use Cases
+* **Buyers / Clients:** Everyday consumers and businesses paying for freelance services, P2P trades, or physical goods who want refund protection until delivery is confirmed, even if they start with local fiat currency.
+* **Merchants / Freelancers:** Sellers and service providers who want guaranteed proof that buyer funds are locked before starting work, protection against ZEC price volatility during fulfillment, private Zcash settlement upon completion, and an easy path to cash out to fiat.
+
+---
+
+## 3. Feature 1: Conditional Cross-Chain Escrow (Buyer Protection)
+
+### 3.1 Core Concept
+Merchants can toggle **Escrow Mode** when generating a payment link or invoice. Instead of swapping and settling immediately upon deposit, the buyer's stablecoin (e.g., USDC) is locked in a non-custodial smart contract on the source chain until delivery is confirmed. Upon buyer approval (or inspection timeout), the contract releases the funds into the cross-chain swap router (NEAR Intents / SwapKit), converting and settling privately into the merchant's shielded Zcash address.
+
+### 3.2 State Machine & Lifecycle
+Every escrow order follows a strict, deterministic state machine:
+* `CREATED`: Merchant generates an escrow link specifying amount (in USD/USDC), delivery deadline (e.g., 7 days), inspection window (e.g., 48–72 hours), and payout Zcash Unified Address.
+* `FUNDED`: Buyer deposits USDC into the source-chain escrow vault. Funds are locked; neither party can withdraw unilaterally.
+* `DELIVERED`: Merchant marks the order as delivered and attaches proof metadata (e.g., tracking ID, deliverable link, or SHA-256 file hash) before the delivery deadline expires. Starts the inspection countdown.
+* `RELEASED`: Triggered when the buyer clicks **Approve & Release**, OR automatically when the inspection window expires without a dispute. Triggers the cross-chain swap into shielded ZEC to the merchant.
+* `REFUNDED`: Triggered if (a) the merchant misses the delivery deadline without marking delivered, (b) the merchant voluntarily cancels the order, or (c) a dispute is resolved in the buyer's favor. Returns 100% of locked USDC to the buyer's source wallet.
+* `DISPUTED`: Triggered if the buyer flags non-delivery or defective delivery during the inspection window. Freezes auto-release until resolved via mutual settlement or designated arbiter ruling.
+
+### 3.3 Functional Requirements
+* **FR-1.1 (Escrow Link Creation):** Merchants must be able to toggle between *Instant Checkout* and *Escrow Checkout* when creating a payment link, setting custom delivery and inspection timeframes.
+* **FR-1.2 (Stablecoin Lock & Volatility Shield):** Escrow vaults must hold funds in stablecoins (USDC) on the source chain during fulfillment, executing the ZEC conversion only at the moment of `RELEASED` settlement.
+* **FR-1.3 (Permissionless Timeout Refunds):** If `current_time > delivery_deadline` while state is `FUNDED`, the buyer must be able to trigger a refund directly from the smart contract without merchant approval.
+* **FR-1.4 (Auto-Release Protection):** If `current_time > inspection_deadline` while state is `DELIVERED` and no dispute is open, the system must allow release execution to prevent buyers from indefinitely trapping merchant funds.
+* **FR-1.5 (Dispute & Arbitration Flow):** Both parties must be able to submit evidence (receipts, tracking numbers, delivery hashes) during a `DISPUTED` state, allowing either a 2-of-2 mutual split or a 2-of-3 arbiter resolution that routes funds strictly to the buyer or merchant settlement rail.
+
+---
+
+## 4. Feature 2: Fiat On-Ramp & Off-Ramp Integration
+
+### 4.1 Core Concept
+Embed regulated third-party fiat-to-crypto and crypto-to-fiat widget/API rails (e.g., Transak, MoonPay, Ramp Network, or regional payment aggregators) directly into the ZPay Shield checkout and merchant dashboard so non-crypto users can pay with cards or bank transfers, and merchants can cash out smoothly.
+
+### 4.2 Functional Requirements
+* **FR-2.1 (Buyer Fiat On-Ramp at Checkout):** On the checkout screen, buyers without crypto can select **"Pay with Card / Bank Transfer"**. The embedded on-ramp widget converts fiat into USDC on the target chain and routes it directly into either the Instant Checkout intent address or the Escrow Vault.
+* **FR-2.2 (Merchant Off-Ramp Access):** Merchants can initiate a cash-out flow from their dashboard—swapping settled funds (or incoming checkout payouts) into stablecoins/fiat via an integrated off-ramp widget to withdraw to local bank accounts.
+* **FR-2.3 (Compliance & Custody Delegation):** ZPay Shield remains non-custodial. All fiat processing, card/bank rails, KYC/AML checks, and local regulatory compliance are delegated entirely to the licensed third-party ramp provider.
+* **FR-2.4 (Webhook & Order Sync):** ZPay Shield listens to ramp provider webhooks (`ORDER_COMPLETED`, `ORDER_FAILED`) to automatically update invoice/escrow funding status once on-ramp settlement lands on-chain.
+
+---
+
+## 5. Non-Functional Requirements & Guardrails
+* **Non-Custodial Architecture:** ZPay Shield never holds user private keys or takes unilateral custody of user funds. Escrow funds reside in audited/verifiable smart contracts, and instant payouts route directly via cross-chain intents.
+* **Privacy Preservation:** Merchant shielded Zcash addresses remain private on Zcash; cross-chain settlement completes into shielded pools without exposing the merchant's full balance history.
+* **Transparent Fee Breakdown:** Checkout UI must clearly display network gas, swap spread, escrow protocol fee (if any), and third-party ramp fees before the user confirms payment.
+
+---
+
+## 6. Out of Scope (Phase 2)
+* Custom fiat banking license or direct custody of fiat currency (handled strictly via third-party ramp partners).
+* Automated oracle verification of physical shipping without human/dispute fallback.
+* Native Zcash-side smart contracts (escrow custody lives on the EVM/smart-contract source chain prior to ZEC settlement).
+
+---
+
+## 7. Success Metrics & Validation
+* **Escrow Completion Rate:** Percentage of `FUNDED` escrow orders that successfully reach `RELEASED` settlement into shielded ZEC without dispute.
+* **Refund Reliability:** 100% deterministic refund execution on expired or cancelled test orders.
+* **Fiat Checkout Conversion:** End-to-end completion of a sandbox/testnet fiat on-ramp payment funding an invoice/escrow order and settling into ZEC.

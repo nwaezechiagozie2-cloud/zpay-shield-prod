@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==8.4.2
+eth-tester==0.13.0b1
+py-evm==0.12.1b1
