@@ -11,6 +11,7 @@ const tag = (state, mode) => `<span class="tag ${['RELEASED','SUCCESS'].includes
 const date = seconds => seconds ? new Date(seconds * 1000).toLocaleString() : 'Starts after funding';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const assetSymbol = asset => asset === 'ZEC.ZEC' ? 'ZEC' : asset.includes('wnear') ? 'wNEAR' : 'USDC';
+const terminalSwapStates = ['SUCCESS', 'REFUNDED', 'FAILED'];
 
 async function api(path, method = 'GET', body) {
   const response = await fetch(path, {method, credentials: 'same-origin', headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
@@ -23,6 +24,8 @@ async function api(path, method = 'GET', body) {
 }
 
 let toastTimer;
+let observedWallet;
+let signingOut = false;
 function toast(message, error = false) {
   const element = document.getElementById('toast');
   element.textContent = message; element.className = 'toast' + (error ? ' error' : ''); element.hidden = false;
@@ -33,23 +36,57 @@ function updateWallet() {
   walletButton.textContent = S.address ? `${short(S.address)} · Disconnect` : 'Connect wallet';
 }
 
-async function ensureNetwork() {
-  if (!window.ethereum) throw new Error('Install MetaMask or Rabby to connect an Ethereum wallet.');
-  const chain = await window.ethereum.request({method:'eth_chainId'});
+function walletProvider() {
+  const provider = window.ethereum ?? window.phantom?.ethereum;
+  if (provider && provider !== observedWallet) {
+    observedWallet?.removeListener?.('accountsChanged', walletAccountsChanged);
+    provider.on?.('accountsChanged', walletAccountsChanged);
+    observedWallet = provider;
+  }
+  return provider;
+}
+
+async function disconnectWallet() {
+  if (signingOut) return;
+  signingOut = true;
+  try {
+    await api('/api/auth/logout', 'POST');
+    S.address = null;
+    S.dashboard = null;
+    updateWallet();
+    await loadRoute();
+  } finally {
+    signingOut = false;
+  }
+}
+
+async function walletAccountsChanged(accounts) {
+  const address = accounts?.[0]?.toLowerCase();
+  if (!address || !S.address || address === S.address || signingOut) return;
+  try {
+    await disconnectWallet();
+    toast('Wallet changed. Sign in with the active account.');
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function ensureNetwork(provider) {
+  const chain = await provider.request({method:'eth_chainId'});
   const target = '0x' + S.config.chain_id.toString(16);
-  if (chain.toLowerCase() !== target) await window.ethereum.request({method:'wallet_switchEthereumChain', params:[{chainId:target}]});
+  if (chain.toLowerCase() !== target) await provider.request({method:'wallet_switchEthereumChain', params:[{chainId:target}]});
 }
 
 async function connect() {
-  if (S.address) {
-    await api('/api/auth/logout', 'POST'); S.address = null; S.dashboard = null; updateWallet(); await loadRoute(); return;
-  }
-  if (!window.ethereum) throw new Error('Install MetaMask or Rabby to connect an Ethereum wallet.');
-  const accounts = await window.ethereum.request({method:'eth_requestAccounts'});
-  const address = accounts[0].toLowerCase();
+  if (S.address) return disconnectWallet();
+  const provider = walletProvider();
+  if (!provider) throw new Error('Open ZPay in Phantom’s mobile browser or use an Ethereum wallet extension.');
+  const accounts = await provider.request({method:'eth_requestAccounts'});
+  const address = accounts[0]?.toLowerCase();
+  if (!address) throw new Error('Unlock your wallet and choose an Ethereum account.');
   const challenge = await api('/api/auth/challenge', 'POST', {address});
   const messageHex = '0x' + Array.from(new TextEncoder().encode(challenge.message), byte => byte.toString(16).padStart(2,'0')).join('');
-  const signature = await window.ethereum.request({method:'personal_sign', params:[messageHex, address]});
+  const signature = await provider.request({method:'personal_sign', params:[messageHex, address]});
   const verified = await api('/api/auth/verify', 'POST', {nonce:challenge.nonce, signature});
   S.address = verified.address; updateWallet(); toast('Wallet connected. Sign-in does not transfer funds.'); await loadRoute();
 }
@@ -73,11 +110,16 @@ function ask(title, content, confirmLabel = 'Continue in wallet') {
 }
 
 async function sendTransaction(tx) {
-  await ensureNetwork();
-  const accounts = await window.ethereum.request({method:'eth_accounts'});
-  if (accounts[0]?.toLowerCase() !== S.address) throw new Error('Your active wallet changed. Disconnect and sign in again.');
+  const provider = walletProvider();
+  if (!provider) throw new Error('Open ZPay in your wallet browser to sign this transaction.');
+  const availableAccounts = await provider.request({method:'eth_accounts'});
+  if (!availableAccounts.length) await provider.request({method:'eth_requestAccounts'});
+  await ensureNetwork(provider);
+  const accounts = await provider.request({method:'eth_accounts'});
+  const sender = tx.from.toLowerCase();
+  if (accounts[0]?.toLowerCase() !== sender || S.address !== sender) throw new Error('Select the Ethereum account you signed in with, then try again.');
   const {chainId, ...request} = tx;
-  return window.ethereum.request({method:'eth_sendTransaction', params:[request]});
+  return provider.request({method:'eth_sendTransaction', params:[request]});
 }
 
 async function waitReceipt(hash) {
@@ -157,6 +199,7 @@ const actionNames = {create:'Create escrow on-chain',fund:'Lock USDC in escrow',
 function escrowPanel(link) {
   const sequence = ['CREATED','FUNDED','DELIVERED','RELEASED'];
   const progress = sequence.indexOf(link.state);
+  const actions = link.actions ?? [];
   return `<section class="panel"><div class="row between"><h2>Protected checkout</h2>${tag(link.state,'escrow')}</div><div class="timeline">${sequence.map((state,i)=>`<div class="timeline-step ${i <= progress ? 'done' : ''}"><span class="step-dot">${i+1}</span>${state.toLowerCase()}</div>`).join('')}</div><h3 class="status-title">${escape(link.state.toLowerCase().replace(/^./,x=>x.toUpperCase()))}</h3><p class="muted">${S.config.shielded_payouts && link.state === 'RELEASED' ? 'The merchant can claim the USDC and swap it for shielded ZEC from their wallet.' : stateDescriptions[link.state]}</p>
     ${!S.config.escrow_configured ? '<div class="notice">The merchant can keep this as a draft until an escrow contract is configured.</div>' : ''}
     ${!link.arbiter && link.state === 'CREATED' ? '<div class="notice">Add an arbiter wallet before creating the order on-chain.</div>' : ''}
@@ -166,11 +209,11 @@ function escrowPanel(link) {
     ${link.buyer ? `<div class="receipt-row"><span class="muted">Buyer</span><span>${escape(short(link.buyer))}</span></div>` : ''}
     ${BigInt(link.merchant_claim || '0') > 0n ? `<div class="receipt-row"><span class="muted">Merchant claim</span><span>${money(Number(link.merchant_claim) / 1e6)} USDC</span></div>` : ''}
     ${BigInt(link.buyer_refund || '0') > 0n ? `<div class="receipt-row"><span class="muted">Returned to buyer</span><span>${money(Number(link.buyer_refund) / 1e6)} USDC</span></div>` : ''}
-    <div class="actions">${!S.address ? '<button class="button primary" data-connect>Connect wallet to continue</button>' : link.actions.filter(x=>!['evidence'].includes(x)).map(action=>`<button class="button ${['cancel','dispute'].includes(action) ? 'danger' : 'primary'}" data-action="${action}" ${!S.config.escrow_configured ? 'disabled' : ''}>${actionNames[action]}</button>`).join('')}${link.state === 'CREATED' && !link.onchain && S.address === link.merchant ? '<button class="button secondary" data-arbiter>Set arbiter</button>' : ''}</div>
+    <div class="actions">${!S.address ? '<button class="button primary" data-connect>Connect wallet to continue</button>' : actions.filter(x=>x !== 'evidence').map(action=>`<button class="button ${['cancel','dispute'].includes(action) ? 'danger' : 'primary'}" data-action="${action}" ${!S.config.escrow_configured ? 'disabled' : ''}>${actionNames[action]}</button>`).join('')}${link.state === 'CREATED' && !link.onchain && S.address === link.merchant ? '<button class="button secondary" data-arbiter>Set arbiter</button>' : ''}</div>
     ${S.config.escrow_configured && S.address ? '<button class="link-button" data-sync>Refresh on-chain state ↻</button>' : ''}
     <p class="hint">Timeout release and refunds are permissionless transactions. Execution still requires a wallet transaction and gas.</p>
     <div id="evidence-list"></div>
-    ${link.actions.includes('evidence') ? '<form id="evidence-form"><div class="field"><label for="evidence-content">Dispute evidence</label><textarea id="evidence-content" name="content" maxlength="4000" required placeholder="Describe the issue, paste a tracking reference, or add a deliverable URL."></textarea></div><button class="button secondary" type="submit">Submit evidence</button></form>' : ''}
+    ${actions.includes('evidence') ? '<form id="evidence-form"><div class="field"><label for="evidence-content">Dispute evidence</label><textarea id="evidence-content" name="content" maxlength="4000" required placeholder="Describe the issue, paste a tracking reference, or add a deliverable URL."></textarea></div><button class="button secondary" type="submit">Submit evidence</button></form>' : ''}
     ${S.checkout ? (S.config.shielded_payouts ? mayaReceipt(S.checkout) : swapReceipt(S.checkout)) : ''}
     ${S.config.shielded_payouts && link.state === 'RELEASED' && S.address === link.merchant &&
        (!S.checkout || canRequote(S.checkout)) ? '<button class="button primary" data-quote-zec>Get shielded ZEC quote</button>' : ''}
@@ -215,53 +258,112 @@ function mayaReceipt(session) {
 
 function swapReceipt(session) {
   const success = session.status === 'SUCCESS';
-  const terminal = ['SUCCESS','REFUNDED','FAILED'].includes(session.status);
+  const terminal = terminalSwapStates.includes(session.status);
   const required = session.upstream_status?.quoteResponse?.quote?.minAmountIn;
   const deposited = session.upstream_status?.swapDetails?.depositedAmount;
-  const shortfall = required && deposited && BigInt(required) > BigInt(deposited) ? BigInt(required) - BigInt(deposited) : null;
+  const shortfall = /^\d+$/.test(required) && /^\d+$/.test(deposited) && BigInt(required) > BigInt(deposited) ? BigInt(required) - BigInt(deposited) : null;
   return `<div class="invoice-meta"><div class="row between"><h3>${success ? 'Settlement confirmed' : 'Swap ' + session.status.toLowerCase().replaceAll('_',' ')}</h3>${tag(session.status)}</div><div class="receipt-row"><span class="muted">Deposit amount</span><span>${escape(session.amount_in_formatted)} ${escape(session.origin_symbol)}</span></div><div class="receipt-row"><span class="muted">${success ? 'Settled output' : 'Quoted output'}</span><span>${escape(session.amount_out_formatted)} ${session.destination_asset.includes('wnear') ? 'wNEAR' : 'USDC'}</span></div>${!terminal ? `<div class="receipt-row"><span class="muted">Quote expires</span><span>${escape(new Date(session.deadline).toLocaleString())}</span></div><div class="deposit-qr"><img src="/api/status/${encodeURIComponent(session.deposit_address)}/qr.svg" alt="Deposit address QR code" width="180" height="180"></div><div class="copybox">${escape(session.deposit_address)}</div><button class="link-button" data-copy="${escape(session.deposit_address)}">Copy deposit address</button>${shortfall ? `<div class="notice error">Deposit shortfall: ${escape(shortfall.toString())} base units. Send the remaining amount to the same address before expiry.</div>` : ''}${session.purpose === 'instant' && session.status === 'PENDING_DEPOSIT' && new Date(session.deadline) > new Date() && session.origin_blockchain === 'eth' ? '<div class="actions"><button class="button primary" data-send-instant>Send from connected wallet</button></div>' : ''}<form id="tx-form"><div class="field"><label for="tx-hash">Already sent? Submit transaction hash</label><input id="tx-hash" name="tx_hash" class="mono" required placeholder="0x…"></div><button class="button secondary small">Submit transaction</button></form>` : `<p class="muted">${success ? 'The provider confirmed payment to the NEAR testnet destination.' : 'This quote is finished. Check your refund wallet for returned funds.'}</p>`}</div>`;
 }
 
 async function renderCheckout() {
   const link = S.link;
-  app.innerHTML = `<a class="checkout-back" href="/" data-nav>← Merchant dashboard</a><div class="checkout-layout">${invoiceSummary(link)}${link.mode === 'escrow' ? escrowPanel(link) : instantPanel(link)}</div>`;
+  const layout = document.createElement('div');
+  layout.className = 'checkout-layout';
+  layout.innerHTML = invoiceSummary(link);
+  const renderPanel = link.mode === 'escrow' ? escrowPanel : instantPanel;
+  let panel;
+  try {
+    panel = renderPanel(link);
+  } catch (error) {
+    panel = `<section class="panel"><h2>Unable to load checkout</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Retry</button></section>`;
+  }
+  layout.insertAdjacentHTML('beforeend', panel);
+  app.innerHTML = '<a class="checkout-back" href="/" data-nav>← Merchant dashboard</a>';
+  app.append(layout);
   if (S.address && [link.merchant,link.buyer,link.arbiter].includes(S.address) && link.mode === 'escrow') {
-    const data = await api(`/api/links/${link.id}/evidence`).catch(()=>({evidence:[]}));
     const target = document.getElementById('evidence-list');
+    const data = await api(`/api/links/${link.id}/evidence`).catch(()=>({evidence:[]}));
     if (target) target.innerHTML = data.evidence.map(entry=>`<article class="evidence-entry"><div class="row between"><span class="tag">${escape(entry.kind)}</span><span class="hint mono">${escape(short(entry.author))}</span></div><p>${escape(entry.content)}</p><div class="hint mono">Proof ${escape(short(entry.digest))}</div></article>`).join('');
   }
 }
 
+function showRouteError(error) {
+  app.innerHTML = `<div class="loading"><h2>Unable to load this page</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Retry</button></div>`;
+}
+
+function writeCheckoutStorage(key, value) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Keep the current checkout usable if the wallet browser blocks storage.
+  }
+}
+
+function readCheckoutStorage(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+async function restoreCheckout(id, address) {
+  if (!address) return null;
+  const saved = readCheckoutStorage(`zpay:${address}:${id}`);
+  let session = saved ? (await api('/api/status/' + encodeURIComponent(saved)).catch(()=>({session:null}))).session : null;
+  if (!S.config.shielded_payouts) return session;
+  if (!session) session = (await api(`/api/links/${encodeURIComponent(id)}/checkout`)).session;
+  if (session) {
+    const pendingHash = readCheckoutStorage(`zpay:tx:${session.deposit_address}`);
+    if (pendingHash) {
+      const result = await api(`/api/status/${encodeURIComponent(session.deposit_address)}/submit`, 'POST', {tx_hash:pendingHash}).catch(()=>null);
+      if (result) session = result.session;
+    }
+  }
+  return session;
+}
+
 async function loadRoute() {
-  const match = location.pathname.match(/^\/pay\/([^/]+)\/?$/);
-  if (match) {
+  const path = location.pathname;
+  const address = S.address;
+  const isCurrent = () => path === location.pathname && address === S.address;
+  S.link = null;
+  S.checkout = null;
+  try {
+    const match = path.match(/^\/pay\/([^/]+)\/?$/);
+    if (!match) {
+      const dashboard = address ? await api('/api/links') : null;
+      if (!isCurrent()) return;
+      S.dashboard = dashboard;
+      renderDashboard();
+      if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+      return;
+    }
+    app.innerHTML = '<div class="loading">Loading invoice…</div>';
     const id = decodeURIComponent(match[1]);
-    S.link = (await api('/api/links/' + encodeURIComponent(id))).link;
-    if (!S.config.shielded_payouts && S.link.mode === 'instant') await loadTokens().catch(error=>toast(error.message,true));
-    const key = `zpay:${S.address}:${id}`;
-    const saved = S.address && localStorage.getItem(key);
-    S.checkout = saved ? (await api('/api/status/' + encodeURIComponent(saved)).catch(()=>({session:null}))).session : null;
-    if (!S.checkout && S.address && S.config.shielded_payouts) {
-      S.checkout = (await api('/api/links/' + encodeURIComponent(id) + '/checkout')).session;
-    }
-    if (S.checkout && S.config.shielded_payouts) {
-      const pendingHash = localStorage.getItem(`zpay:tx:${S.checkout.deposit_address}`);
-      if (pendingHash) {
-        const result = await api(`/api/status/${encodeURIComponent(S.checkout.deposit_address)}/submit`, 'POST', {tx_hash:pendingHash}).catch(()=>null);
-        if (result) S.checkout = result.session;
-      }
-    }
-    await renderCheckout();
-  } else {
-    S.link = null; S.checkout = null;
-    S.dashboard = S.address ? await api('/api/links') : null;
-    renderDashboard();
-    if (location.hash) document.querySelector(location.hash)?.scrollIntoView();
+    const {link} = await api('/api/links/' + encodeURIComponent(id));
+    if (!isCurrent()) return;
+    S.link = link;
+    if (link.mode === 'escrow') renderCheckout().catch(error => {if (isCurrent()) showRouteError(error);});
+    else if (!S.config.shielded_payouts) await loadTokens().catch(error=>toast(error.message,true));
+    if (!isCurrent()) return;
+    const checkout = await restoreCheckout(id, address).catch(error => {
+      if (isCurrent()) toast(error.message, true);
+      return null;
+    });
+    if (!isCurrent() || S.checkout) return;
+    S.checkout = checkout;
+    if (link.mode !== 'escrow' || checkout) await renderCheckout();
+  } catch (error) {
+    if (isCurrent()) showRouteError(error);
   }
 }
 
 async function saveCheckout(session) {
-  S.checkout = session; localStorage.setItem(`zpay:${S.address}:${S.link.id}`,session.deposit_address); await renderCheckout();
+  S.checkout = session;
+  writeCheckoutStorage(`zpay:${S.address}:${S.link.id}`, session.deposit_address);
+  await renderCheckout();
 }
 
 async function runAction(action) {
@@ -312,8 +414,8 @@ async function runAction(action) {
 
 document.addEventListener('click', async event => {
   const button = event.target.closest('button,a'); if (!button) return;
-  if (button.matches('[data-nav]')) {
-    event.preventDefault(); history.pushState({},'',button.getAttribute('href')); await loadRoute().catch(error=>toast(error.message,true)); return;
+  if (S.config && button.matches('[data-nav]')) {
+    event.preventDefault(); history.pushState({},'',button.getAttribute('href')); await loadRoute(); return;
   }
   if (button.dataset.mode) {
     S.mode = button.dataset.mode;
@@ -324,18 +426,20 @@ document.addEventListener('click', async event => {
   if (button.dataset.copy) {
     await navigator.clipboard.writeText(button.dataset.copy).then(()=>toast('Copied to clipboard.')).catch(()=>toast('Clipboard unavailable. Select and copy the address manually.',true)); return;
   }
-  if (S.busy) return;
+  if (S.busy || signingOut || (!S.config && !button.hasAttribute('data-refresh'))) return;
   S.busy = true; button.disabled = true;
   try {
     if (button === walletButton || button.hasAttribute('data-connect')) await connect();
-    else if (button.hasAttribute('data-refresh')) await loadRoute();
-    else if (button.hasAttribute('data-sync')) {S.link = (await api(`/api/links/${S.link.id}/sync`,'POST')).link; await renderCheckout();}
+    else if (button.hasAttribute('data-refresh')) {
+      if (S.config) await loadRoute();
+      else await init().catch(showRouteError);
+    } else if (button.hasAttribute('data-sync')) {S.link = (await api(`/api/links/${S.link.id}/sync`,'POST')).link; await renderCheckout();}
     else if (button.dataset.action) await runAction(button.dataset.action);
     else if (button.hasAttribute('data-arbiter')) {
       const value = await ask('Set arbiter wallet','<p>The arbiter must be different from the merchant and the eventual buyer.</p><div class="field"><label for="arbiter-address">Ethereum arbiter address</label><input id="arbiter-address" name="address" required placeholder="0x…"></div>','Save arbiter');
       if (value) {S.link = (await api(`/api/links/${S.link.id}/arbiter`,'PATCH',value)).link; await renderCheckout();}
     } else if (button.hasAttribute('data-new-quote')) {
-      localStorage.removeItem(`zpay:${S.address}:${S.link.id}`); S.checkout = null; await renderCheckout();
+      writeCheckoutStorage(`zpay:${S.address}:${S.link.id}`, null); S.checkout = null; await renderCheckout();
     } else if (button.hasAttribute('data-quote-zec')) {
       if (!S.address) {
         await connect();
@@ -353,7 +457,7 @@ document.addEventListener('click', async event => {
       }
       const path = `/api/status/${encodeURIComponent(session.deposit_address)}`;
       const pendingKey = `zpay:tx:${session.deposit_address}`;
-      const pendingHash = localStorage.getItem(pendingKey);
+      const pendingHash = readCheckoutStorage(pendingKey);
       if (pendingHash) {
         const tracked = await api(path + '/submit', 'POST', {tx_hash:pendingHash});
         await saveCheckout(tracked.session);
@@ -368,7 +472,7 @@ document.addEventListener('click', async event => {
         if (prepared.approval) throw new Error('The USDC approval has not been recognized yet. Try again shortly.');
       }
       const hash = await sendTransaction(prepared.transaction);
-      localStorage.setItem(pendingKey, hash);
+      writeCheckoutStorage(pendingKey, hash);
       const tracked = await api(path + '/submit', 'POST', {tx_hash:hash});
       await saveCheckout(tracked.session);
     } else if (button.hasAttribute('data-send-instant')) {
@@ -418,7 +522,7 @@ document.addEventListener('submit', async event => {
     } else if (form.id === 'tx-form') {
       const checkoutId = S.checkout.deposit_address;
       const updated = await api(`/api/status/${encodeURIComponent(checkoutId)}/submit`,'POST',data);
-      if (S.config.shielded_payouts) localStorage.setItem(`zpay:tx:${checkoutId}`,data.tx_hash);
+      if (S.config.shielded_payouts) writeCheckoutStorage(`zpay:tx:${checkoutId}`, data.tx_hash);
       await saveCheckout(updated.session);
     }
   } catch (error) {
@@ -427,10 +531,7 @@ document.addEventListener('submit', async event => {
   } finally {S.busy = false; submit.disabled = false;}
 });
 
-window.addEventListener('popstate',()=>loadRoute().catch(error=>toast(error.message,true)));
-window.ethereum?.on?.('accountsChanged',async()=>{
-  await api('/api/auth/logout','POST').catch(()=>{}); S.address = null; S.dashboard = null; updateWallet(); await loadRoute(); toast('Wallet changed. Connect again to sign in with this account.');
-});
+window.addEventListener('popstate',()=>{if (S.config) loadRoute();});
 
 async function init() {
   const [config, auth] = await Promise.all([api('/api/config'), api('/api/auth/me')]);
@@ -438,18 +539,33 @@ async function init() {
   document.getElementById('network-name').textContent = config.chain_name;
   document.getElementById('payout-asset').textContent = config.payout_asset;
   document.getElementById('network-mode').textContent = config.mode.toUpperCase();
-  if (S.address && window.ethereum) {
-    const accounts = await window.ethereum.request({method:'eth_accounts'});
-    if (accounts[0]?.toLowerCase() !== S.address) {await api('/api/auth/logout','POST'); S.address = null;}
+  updateWallet();
+  const provider = walletProvider();
+  const address = S.address;
+  if (address && provider) {
+    provider.request({method:'eth_accounts'}).then(accounts => {
+      if (S.address === address && provider === observedWallet) return walletAccountsChanged(accounts);
+    }).catch(()=>{});
   }
-  updateWallet(); await loadRoute();
-  setInterval(async()=>{
-    if (S.busy || !S.link || !S.address || ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName) || dialog.open) return;
-    try {
-      if (S.config.escrow_configured && S.link.mode === 'escrow') S.link = (await api(`/api/links/${S.link.id}/sync`,'POST')).link;
-      if (S.checkout && !['SUCCESS','REFUNDED','FAILED'].includes(S.checkout.status)) S.checkout = (await api('/api/status/' + encodeURIComponent(S.checkout.deposit_address))).session;
-      await renderCheckout();
-    } catch (error) {toast(error.message,true);}
-  },15000);
+  await loadRoute();
 }
-init().catch(error=>{app.innerHTML = `<div class="loading"><h2>Workspace unavailable</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Retry</button></div>`;toast(error.message,true);});
+
+setInterval(async()=>{
+  const link = S.link;
+  const checkout = S.checkout;
+  if (S.busy || signingOut || !link || !S.address || ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName) || dialog.open) return;
+  try {
+    const [order, receipt] = await Promise.all([
+      S.config.escrow_configured && link.mode === 'escrow' ? api(`/api/links/${link.id}/sync`,'POST') : null,
+      checkout && !terminalSwapStates.includes(checkout.status) ? api('/api/status/' + encodeURIComponent(checkout.deposit_address)) : null
+    ]);
+    if (S.busy || signingOut || link !== S.link || checkout !== S.checkout || !(order || receipt)) return;
+    if (order) S.link = order.link;
+    if (receipt) S.checkout = receipt.session;
+    await renderCheckout();
+  } catch (error) {
+    if (link === S.link) toast(error.message,true);
+  }
+},15000);
+
+init().catch(showRouteError);
