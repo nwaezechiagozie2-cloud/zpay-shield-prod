@@ -1,6 +1,6 @@
 # ZPay Shield — Python / FastAPI escrow build
 
-The application in this workspace root adds a non-custodial stablecoin escrow flow to the original instant checkout concept. The original `zpay-shield-main/` directory and `prd` are preserved. Fiat on/off ramps are excluded.
+ZPay Shield supports instant checkout and non-custodial stablecoin escrow. The default mode uses Ethereum Sepolia and Tidepool. Mainnet mode uses Ethereum USDC and pays shielded ZEC through MAYAChain.
 
 ## Run locally
 
@@ -50,13 +50,24 @@ The design follows established escrow patterns: locked funds, buyer-controlled a
 
 Timeouts make transactions eligible; they do not create gas-free autonomous transactions. There is no signing keeper in this build. The interface exposes eligible release/refund actions and anyone can call the contract directly if the application is unavailable.
 
-## Settlement and privacy limits
+## Testnet settlement
 
 Escrow release and swap settlement are separate operations. `RELEASED` makes USDC claimable by the merchant while keeping it in the vault. The merchant then requests a fresh Tidepool quote, reviews its payout, and signs `settle` to transfer the claim directly to that quote's deposit address. This avoids a 15-minute quote expiring during a multi-day inspection period. A failed swap refunds to the merchant's Ethereum wallet.
 
 Only the merchant beneficiary can select a settlement deposit. The app verifies the quote's echoed origin asset, amount, refund address and destination against invoice terms. The contract does not verify a provider's cross-chain signature or enforce an external chain's actual payout; merchant-authorized routing and provider settlement receipts are the trust boundary. The backend cannot take or reroute funds on its own.
 
-Tidepool is a community-operated testnet with its own trusted test bridges. Its sandbox payout is test USDC/wNEAR on NEAR, **not shielded ZEC**. The current [NEAR Intents chain support documentation](https://docs.near-intents.org/resources/chain-support) lists Zcash as transparent-address-only. Direct `u1…` payouts require a separately verified route. Mainnet mode is disabled instead of promising unverified privacy. This contract is tested locally but **has not received an external audit**.
+Tidepool’s sandbox payouts are test USDC or wNEAR on NEAR testnet. This contract is tested locally and has received no external audit.
+
+## Mainnet shielded ZEC checkout
+
+Set `ZPAY_MODE=mainnet` in the backend environment. Leave `EVM_CHAIN_ID` and `ESCROW_TOKEN_ADDRESS` unset to use Ethereum chain ID 1 and Circle USDC. If you set `EVM_RPC_URL`, use an Ethereum mainnet RPC that supports `eth_getLogs`. Set `APP_URL` to the app’s origin and `SECURE_COOKIES=true` for HTTPS. Use a separate deployment for testnet so each instance keeps its own chain and invoices.
+
+1. To create an invoice, sign a login message with your Ethereum wallet and enter a mainnet `u1…` Unified Address containing a Sapling receiver, or a `zs1…` Sapling address. Login and instant invoice creation require no gas. The app validates the checksum and selects the exact Sapling receiver to prevent transparent fallback. If your wallet offers an Orchard-only address, generate or obtain a Sapling-compatible receiving address first. [ZIP 316](https://zips.z.cash/zip-0316) · [ZIP 2006](https://zips.z.cash/zip-2006)
+2. For instant checkout, the buyer uses Ethereum mainnet USDC and ETH for gas. Review the live quote, approve the exact USDC amount if needed, then sign the router deposit. The quote includes liquidity and outbound fees and a memo with a minimum ZEC payout. MAYAChain sends failed swaps back to the sending wallet, subject to its refund fees. [MAYAChain router](https://docs.mayaprotocol.com/mayachain-dev-docs/concepts/sending-transactions#evm-chains)
+3. For escrow, deploy the included vault against mainnet USDC and set `ESCROW_CONTRACT_ADDRESS` to that mainnet deployment. After release, the merchant can review a quote, claim the USDC to their own Ethereum wallet, and sign the router deposit. MAYAChain’s Ethereum documentation requires deposits from the wallet. Get a fresh quote if it expires during the claim. [MAYAChain contract deposit limits](https://docs.mayaprotocol.com/mayachain-dev-docs/protocol-development/chain-clients/evm-chains#router)
+4. Check the payout status and outbound transaction ID in the receipt, then verify receipt in the merchant’s Zcash wallet. The app reports MAYAChain’s observed outbound. Public MAYAChain records and Ethereum swap calldata can expose the payout destination and amount. [Example swap and payout](https://midgard.mayachain.info/v2/actions?txid=088c9f5a6322a68e345bdb686dc65bca1dbbde33029001c314c4e9c19b166c88)
+
+`MAYA_NODE_URL` defaults to the public MAYANode API. The app validates quotes against the configured node’s active vault and the supported Ethereum router. Mainnet transactions use real assets. Keep the default Sepolia mode for test funds. The mainnet implementation was checked with live quotes and simulated payments, with no app-originated mainnet payment broadcast during validation.
 
 ## Backend and data
 

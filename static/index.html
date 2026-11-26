@@ -14,9 +14,9 @@
     <nav aria-label="Primary"><a href="/#create-link" data-nav>Create link</a><a href="/#orders" data-nav>Orders</a><a href="/#settlements" data-nav>Settlements</a></nav>
     <button id="wallet-button" class="button primary small">Connect wallet</button>
   </div></header>
-  <div class="network-strip"><span class="network-dot"></span> Ethereum Sepolia <span class="strip-divider">/</span> NEAR testnet settlement <span class="test-badge">TESTNET</span></div>
+  <div class="network-strip"><span class="network-dot"></span><span id="network-name"></span><span class="strip-divider">/</span><span id="payout-asset"></span><span class="test-badge" id="network-mode"></span></div>
   <main id="app" class="container" aria-live="polite"><div class="loading">Loading your workspace…</div></main>
-  <footer class="footer"><div class="container footer-inner"><span>ZPay Shield · Crypto checkout with buyer protection</span><span>Funds stay in your wallet or the escrow contract</span></div></footer>
+  <footer class="footer"><div class="container footer-inner"><span>ZPay Shield · Crypto checkout with buyer protection</span><span>Your wallet signs every payment</span></div></footer>
   <div id="toast" class="toast" role="status" hidden></div>
   <dialog id="action-dialog"><form method="dialog"><h2 id="dialog-title"></h2><div id="dialog-content"></div><div class="dialog-buttons"><button class="button secondary" value="cancel">Cancel</button><button class="button primary" id="dialog-confirm" value="confirm">Continue in wallet</button></div></form></dialog>
 </body>

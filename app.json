@@ -1,15 +1,14 @@
 {
   "name": "ZPay Shield",
-  "description": "FastAPI crypto checkout and non-custodial Ethereum Sepolia escrow with NEAR testnet settlement.",
+  "description": "Crypto checkout and Ethereum escrow with NEAR testnet or shielded ZEC settlement.",
   "stack": "heroku-24",
   "buildpacks": [{"url": "heroku/python"}],
   "formation": {"web": {"quantity": 1, "size": "basic"}},
   "addons": [{"plan": "heroku-postgresql:essential-0"}],
   "env": {
     "ZPAY_MODE": {"value": "testnet"},
-    "EVM_CHAIN_ID": {"value": "11155111"},
     "SECURE_COOKIES": {"value": "true"},
     "APP_URL": {"description": "Public HTTPS URL of this app; required for wallet sign-in origin checks."},
-    "ESCROW_CONTRACT_ADDRESS": {"description": "Set after deploying the testnet contract. Drafts and instant checkout work before deployment.", "required": false}
+    "ESCROW_CONTRACT_ADDRESS": {"description": "Set after deploying the escrow contract on the configured network. Drafts and instant checkout work before deployment.", "required": false}
   }
 }

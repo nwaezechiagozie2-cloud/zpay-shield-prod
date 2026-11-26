@@ -20,12 +20,14 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, delete
 
 from .config import Settings, ROOT
-from .models import Account, Challenge, Login, Link, Checkout, Evidence, Webhook, make_database, timestamp
+from .models import Account, Challenge, Login, Link, Checkout, Evidence, Webhook, MayaDeposit, MayaActiveCheckout, make_database, timestamp
 from .schemas import ChallengeInput, VerifyInput, LinkInput, QuoteInput, ActionInput, EvidenceInput, SubmitInput, ArbiterInput
-from .domain import order_key, content_hash, escrow_actions, TERMINAL_SWAP_STATES, ZERO_ADDRESS
+from .domain import order_key, content_hash, escrow_actions, TERMINAL_SWAP_STATES, ZERO_ADDRESS, near_testnet
 from .chain import Chain, artifact
 from .swap import Swap
+from .maya import Maya, USDC_ASSET, ZEC_ASSET
 from .webhooks import enqueue, deliver, validate_url
+from .zcash import shielded_receiver
 
 log = logging.getLogger('zpay')
 
@@ -34,10 +36,15 @@ def serialize(model):
 
 def link_payload(link, actor=None):
     data = serialize(link)
-    # Delivery evidence and dispute submissions are only returned to participants.
+    shielded = link.payout_address.startswith('zs1')
+    data['settlement_asset'] = 'ZEC' if shielded else 'NEAR testnet'
+    if actor != link.merchant:
+        data.pop('zcash_address')
+        if shielded:
+            data.pop('payout_address')
     data['order_key'] = order_key(link.id)
     data['amount_atomic'] = str(int(Decimal(link.amount_usd) * 10**6))
-    data['actions'] = escrow_actions(link, actor, int(time.time())) if link.mode == 'escrow' else []
+    data['actions'] = escrow_actions(link, actor, int(time.time()), shielded) if link.mode == 'escrow' else []
     return data
 
 def checkout_payload(checkout):
@@ -51,6 +58,10 @@ def create_app(settings=None, http_client=None):
     engine, Session = make_database(settings.database_url)
     client = http_client or httpx.AsyncClient(timeout=12, follow_redirects=False)
     chain, swap = Chain(settings, client), Swap(settings, client)
+    maya = Maya(settings, client, chain)
+    shielded = settings.mode == 'mainnet'
+    shielded_link = Link.payout_address.startswith('zs1')
+    active_links = shielded_link if shielded else ~shielded_link
 
     async def reconcile(db, link):
         if link.mode != 'escrow' or not settings.contract:
@@ -67,22 +78,37 @@ def create_app(settings=None, http_client=None):
         if link.state != previous:
             enqueue(db, link, 'escrow.' + link.state.lower(), link.id, {'state': link.state, 'amountUsd': link.amount_usd})
         db.commit()
+        return state
+
+    async def poll_checkout(db, checkout):
+        if checkout.status not in TERMINAL_SWAP_STATES:
+            if shielded:
+                if checkout.status in {'PENDING_DEPOSIT', 'KNOWN_DEPOSIT_TX'}:
+                    await maya.recover_deposit(db, checkout)
+                await maya.poll(db, checkout, db.get(MayaDeposit, checkout.deposit_address))
+            else:
+                await swap.poll(checkout)
+        if checkout.status == 'SUCCESS':
+            link = db.get(Link, checkout.link_id)
+            details = {'amountUsd': link.amount_usd, 'settledOutput': checkout.amount_out_formatted}
+            if shielded:
+                details.update(checkoutId=checkout.deposit_address, asset=checkout.destination_asset)
+            else:
+                details['depositAddress'] = checkout.deposit_address
+            enqueue(db, link, 'payment.succeeded', checkout.deposit_address, details)
+        db.commit()
 
     async def tick():
         with Session() as db:
-            for link in db.scalars(select(Link).where(Link.mode == 'escrow')).all():
+            for link in db.scalars(select(Link).where(Link.mode == 'escrow', active_links)).all():
                 try:
                     await reconcile(db, link)
                 except Exception:
                     db.rollback()
                     log.warning('Escrow synchronization failed for %s', link.id)
-            for checkout in db.scalars(select(Checkout).where(Checkout.status.not_in(TERMINAL_SWAP_STATES))).all():
+            for checkout in db.scalars(select(Checkout).join(Link).where(active_links, Checkout.status.not_in(TERMINAL_SWAP_STATES))).all():
                 try:
-                    await swap.poll(checkout)
-                    if checkout.status == 'SUCCESS':
-                        link = db.get(Link, checkout.link_id)
-                        enqueue(db, link, 'payment.succeeded', checkout.deposit_address, {'depositAddress': checkout.deposit_address, 'amountUsd': link.amount_usd, 'settledOutput': checkout.amount_out_formatted})
-                    db.commit()
+                    await poll_checkout(db, checkout)
                 except Exception:
                     db.rollback()
                     log.warning('Swap synchronization failed for %s', checkout.deposit_address)
@@ -155,7 +181,7 @@ def create_app(settings=None, http_client=None):
 
     def find_link(db, link_id):
         link = db.get(Link, link_id)
-        if not link:
+        if not link or link.payout_address.startswith('zs1') != shielded:
             raise HTTPException(404, 'Invoice not found.')
         return link
 
@@ -173,13 +199,14 @@ def create_app(settings=None, http_client=None):
     @app.get('/api/config')
     async def config():
         return {
-            'mode': settings.mode, 'chain_id': settings.chain_id, 'chain_name': 'Ethereum Sepolia',
+            'mode': settings.mode, 'chain_id': settings.chain_id, 'chain_name': settings.chain_name,
             'contract_address': settings.contract, 'token_address': settings.token,
             'escrow_configured': bool(settings.contract and settings.token),
-            'fee_bps': settings.fee_bps if settings.fee_recipient else 0,
-            'payout_asset': 'NEAR testnet USDC / wNEAR', 'shielded_settlement_verified': False,
+            'fee_bps': settings.fee_bps if settings.fee_recipient and not shielded else 0,
+            'payout_asset': 'Shielded ZEC' if shielded else 'NEAR testnet USDC / wNEAR',
+            'shielded_payouts': shielded,
             'defaults': {'delivery_seconds': 604800, 'inspection_seconds': 172800},
-            'faucet_url': 'https://app.usetidepool.tech/faucet',
+            'faucet_url': None if shielded else 'https://app.usetidepool.tech/faucet',
         }
 
     @app.post('/api/auth/challenge')
@@ -238,16 +265,19 @@ def create_app(settings=None, http_client=None):
 
     @app.get('/api/tokens')
     async def tokens():
+        if shielded:
+            return {'tokens': [{'assetId': USDC_ASSET, 'symbol': 'USDC', 'blockchain': 'eth',
+                                'contractAddress': settings.token, 'decimals': 6}], 'source': 'mayachain'}
         return {'tokens': await swap.tokens(), 'source': 'tidepool-testnet'}
 
     @app.get('/api/links')
     async def dashboard(request: Request):
         with Session() as db:
             address = actor(request, db)
-            links = db.scalars(select(Link).where(Link.merchant == address).order_by(Link.created_at.desc())).all()
-            participant_orders = db.scalars(select(Link).where(Link.mode == 'escrow', (Link.buyer == address) | (Link.arbiter == address)).order_by(Link.created_at.desc())).all()
-            sessions = db.scalars(select(Checkout).join(Link).where(Link.merchant == address).order_by(Checkout.updated_at.desc())).all()
-            events = db.scalars(select(Webhook).join(Link).where(Link.merchant == address).limit(30)).all()
+            links = db.scalars(select(Link).where(Link.merchant == address, active_links).order_by(Link.created_at.desc())).all()
+            participant_orders = db.scalars(select(Link).where(active_links, Link.mode == 'escrow', (Link.buyer == address) | (Link.arbiter == address)).order_by(Link.created_at.desc())).all()
+            sessions = db.scalars(select(Checkout).join(Link).where(Link.merchant == address, active_links).order_by(Checkout.updated_at.desc())).all()
+            events = db.scalars(select(Webhook).join(Link).where(Link.merchant == address, active_links).limit(30)).all()
             return {'links': [link_payload(link, address) for link in links], 'participating': [link_payload(link, address) for link in participant_orders], 'ledger': [checkout_payload(s) for s in sessions], 'webhooks': [serialize(e) for e in events],
                     'stats': {'links': len(links), 'locked_usdc': str(sum(Decimal(l.amount_usd) for l in links if l.state in {'FUNDED', 'DELIVERED', 'DISPUTED'})), 'settled_count': sum(s.status == 'SUCCESS' for s in sessions)}}
 
@@ -259,6 +289,12 @@ def create_app(settings=None, http_client=None):
             if body.arbiter == address:
                 raise ValueError('Arbiter must be a different wallet from the merchant.')
             data = body.model_dump()
+            if shielded:
+                address_input = body.payout_address.strip()
+                data['payout_address'] = shielded_receiver(address_input)
+                data['zcash_address'] = address_input
+            else:
+                data['payout_address'] = near_testnet(body.payout_address)
             data['amount_usd'] = format(body.amount_usd, '.2f')
             link = Link(id='lnk_' + secrets.token_hex(8), merchant=address, **data)
             db.add(link); db.commit()
@@ -297,6 +333,8 @@ def create_app(settings=None, http_client=None):
             await reconcile(db, link)
             now = await chain.network_time()
             if body.action == 'settle':
+                if shielded:
+                    raise ValueError('Claim released USDC before creating a MAYAChain swap.')
                 session = db.get(Checkout, body.deposit_address)
                 if not session or session.link_id != link.id or session.purpose != 'escrow' or session.owner != address:
                     raise ValueError('Request a settlement quote for this invoice first.')
@@ -310,16 +348,16 @@ def create_app(settings=None, http_client=None):
 
     @app.post('/api/escrow/deployment')
     async def deployment(request: Request):
-        from .chain import calldata
         from eth_abi import encode
         with Session() as db:
             address = actor(request, db)
-        tokens = await swap.tokens()
-        token = next((t for t in tokens if t['blockchain'] == 'eth' and t.get('contractAddress', '').lower() == settings.token and t['symbol'] == 'USDC' and t['decimals'] == 6), None)
-        if not token:
-            raise ValueError('Configured token is not the provider Ethereum Sepolia USDC.')
+        if not shielded:
+            provider_tokens = await swap.tokens()
+            if not any(t['blockchain'] == 'eth' and t.get('contractAddress', '').lower() == settings.token
+                       and t['symbol'] == 'USDC' and t['decimals'] == 6 for t in provider_tokens):
+                raise ValueError('Configured token is not the provider Ethereum Sepolia USDC.')
         if int(await chain.rpc('eth_chainId', []), 16) != settings.chain_id:
-            raise ValueError('RPC is not Ethereum Sepolia.')
+            raise ValueError(f'RPC must connect to {settings.chain_name}.')
         return {'transaction': {'from': address, 'data': artifact()['bytecode'] + encode(['address'], [settings.token]).hex(), 'value': '0x0', 'chainId': hex(settings.chain_id)}, 'token_address': settings.token}
 
     @app.get('/api/transactions/{tx_hash}')
@@ -342,7 +380,16 @@ def create_app(settings=None, http_client=None):
         from .chain import calldata
         with Session() as db:
             address = actor(request, db); session = db.get(Checkout, deposit_address)
-            if not session or session.owner != address or session.purpose != 'instant':
+            if not session or session.owner != address:
+                raise HTTPException(404, 'Instant checkout session not found.')
+            find_link(db, session.link_id)
+            if shielded:
+                if session.purpose == 'escrow':
+                    state = await reconcile(db, db.get(Link, session.link_id))
+                    if not state or state['state'] != 'RELEASED' or int(state['merchant_claim']) or state['settlement_deposit'] != address:
+                        raise ValueError('Claim the released USDC to your merchant wallet first.')
+                return await maya.prepare(session, db.get(MayaDeposit, deposit_address))
+            if session.purpose != 'instant':
                 raise HTTPException(404, 'Instant checkout session not found.')
             if session.status != 'PENDING_DEPOSIT' or datetime.fromisoformat(session.deadline.replace('Z', '+00:00')).timestamp() <= time.time() + 60:
                 raise ValueError('Quote is expired or already processing.')
@@ -386,11 +433,45 @@ def create_app(settings=None, http_client=None):
     async def quote(link_id: str, body: QuoteInput, request: Request):
         with Session() as db:
             address = actor(request, db); link = find_link(db, link_id)
-            purpose = 'escrow' if link.mode == 'escrow' else 'instant'
+            purpose = link.mode
+            if shielded:
+                if body.origin_asset != USDC_ASSET:
+                    raise ValueError('Shielded ZEC checkout accepts Ethereum mainnet USDC.')
+                amount = int(Decimal(link.amount_usd) * 10**6)
+                prior_id = None
+                if purpose == 'escrow':
+                    merchant_only(link, address)
+                    state = await reconcile(db, link)
+                    if not state or link.state != 'RELEASED':
+                        raise ValueError('The buyer or inspection timeout must release escrow first.')
+                    claim_destination = ZERO_ADDRESS if int(link.merchant_claim) else address
+                    if state['settlement_deposit'] != claim_destination:
+                        raise ValueError('Claim the released USDC to your merchant wallet to use this swap.')
+                    amount -= int(link.buyer_refund)
+                current = db.get(MayaActiveCheckout, (link.id, address))
+                if current:
+                    prior_id = current.checkout_id
+                    existing = db.get(Checkout, prior_id)
+                    await poll_checkout(db, existing)
+                    if existing.status not in {'FAILED', 'REFUNDED'}:
+                        return {'session': checkout_payload(existing)}
+                session = await maya.create_quote(db, link, address, amount, purpose, prior_id)
+                return {'session': checkout_payload(session)}
             if purpose == 'escrow':
                 await reconcile(db, link)
             session = await swap.create_quote(db, link, address, body.origin_asset, body.refund_address, purpose)
             return {'session': checkout_payload(session)}
+
+    @app.get('/api/links/{link_id}/checkout')
+    async def latest_checkout(link_id: str, request: Request):
+        with Session() as db:
+            address = actor(request, db)
+            link = find_link(db, link_id)
+            if not shielded:
+                raise HTTPException(404, 'Checkout history is unavailable for this route.')
+            current = db.get(MayaActiveCheckout, (link.id, address))
+            session = db.get(Checkout, current.checkout_id) if current else None
+            return {'session': checkout_payload(session) if session else None}
 
     @app.get('/api/status/{deposit_address}')
     async def status(deposit_address: str, request: Request):
@@ -402,11 +483,7 @@ def create_app(settings=None, http_client=None):
             link = find_link(db, session.link_id)
             if address not in {session.owner, link.merchant}:
                 raise HTTPException(403, 'This checkout belongs to another wallet.')
-            if session.status not in TERMINAL_SWAP_STATES:
-                await swap.poll(session)
-            if session.status == 'SUCCESS':
-                enqueue(db, link, 'payment.succeeded', session.deposit_address, {'depositAddress': session.deposit_address, 'amountUsd': link.amount_usd, 'settledOutput': session.amount_out_formatted})
-            db.commit()
+            await poll_checkout(db, session)
             return {'session': checkout_payload(session)}
 
     @app.post('/api/status/{deposit_address}/submit')
@@ -415,6 +492,11 @@ def create_app(settings=None, http_client=None):
             address = actor(request, db); session = db.get(Checkout, deposit_address)
             if not session or session.owner != address:
                 raise HTTPException(404, 'Checkout session not found for this wallet.')
+            find_link(db, session.link_id)
+            if shielded:
+                deposit = db.get(MayaDeposit, deposit_address)
+                await maya.attach(db, session, deposit, body.tx_hash)
+                return {'session': checkout_payload(session)}
             await swap.request('POST', '/deposit/submit', json={'depositAddress': deposit_address, 'txHash': body.tx_hash})
             await swap.poll(session); db.commit()
             return {'session': checkout_payload(session)}
@@ -430,6 +512,8 @@ def create_app(settings=None, http_client=None):
             link = find_link(db, session.link_id)
             if address not in {session.owner, link.merchant}:
                 raise HTTPException(403, 'This checkout belongs to another wallet.')
+            if shielded:
+                raise HTTPException(404, 'MAYAChain deposits require a router transaction.')
             code = qrcode.make(session.deposit_address, image_factory=qrcode.image.svg.SvgPathImage)
             return Response(content=code.to_string(), media_type='image/svg+xml')
 
@@ -437,7 +521,7 @@ def create_app(settings=None, http_client=None):
     async def export(request: Request):
         with Session() as db:
             address = actor(request, db)
-            rows = db.execute(select(Checkout, Link).join(Link).where(Link.merchant == address)).all()
+            rows = db.execute(select(Checkout, Link).join(Link).where(Link.merchant == address, active_links)).all()
             out = io.StringIO(); writer = csv.writer(out)
             writer.writerow(['Updated UTC', 'Invoice', 'Title', 'USD', 'Origin token', 'Origin chain', 'Deposit', 'Payout', 'Status'])
             def safe(value):

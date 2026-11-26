@@ -39,7 +39,7 @@ class Chain:
         if not settings.contract or not settings.token:
             raise ValueError('Escrow deployment is not configured. Deploy with your wallet, then set ESCROW_CONTRACT_ADDRESS.')
         if int(await self.rpc('eth_chainId', []), 16) != settings.chain_id:
-            raise ValueError('RPC must connect to Ethereum Sepolia.')
+            raise ValueError(f'RPC must connect to {settings.chain_name}.')
         code = await self.rpc('eth_getCode', [settings.contract, 'latest'])
         if code.lower() != artifact()['deployedBytecode'].lower():
             raise ValueError('Configured escrow bytecode does not match this reviewed source.')
@@ -49,7 +49,7 @@ class Chain:
             raise ValueError('Escrow token does not match configured token.')
         decimal_result = await self.call(token, calldata('decimals()'))
         if int(decimal_result, 16) != 6:
-            raise ValueError('Escrow requires a 6-decimal stablecoin test token.')
+            raise ValueError('Escrow requires a 6-decimal USDC token.')
 
     async def read_order(self, link):
         await self.verify_contract()
@@ -70,13 +70,13 @@ class Chain:
             'buyer_refund': str(values[12]), 'settlement_deposit': values[13].lower(),
         }
 
-    async def network_time(self):
-        block = await self.rpc('eth_getBlockByNumber', ['latest', False])
+    async def network_time(self, block_number='latest'):
+        block = await self.rpc('eth_getBlockByNumber', [block_number, False])
         return int(block['timestamp'], 16)
 
     async def prepare(self, link, action, actor, now):
         from .domain import escrow_actions, content_hash
-        if action.action not in escrow_actions(link, actor, now):
+        if action.action not in escrow_actions(link, actor, now, self.settings.mode == 'mainnet'):
             raise ValueError('This action is not available for this wallet and escrow state.')
         key = bytes.fromhex(order_key(link.id)[2:])
         args = [key]
@@ -99,9 +99,9 @@ class Chain:
         elif action.action == 'vote':
             functions['vote'] = 'voteResolution(bytes32,uint256)'
             types += ['uint256']; args += [action.buyer_bps]
-        elif action.action == 'settle':
-            functions['settle'] = 'settle(bytes32,address)'
-            types += ['address']; args += [action.deposit_address]
+        elif action.action in {'settle', 'claim'}:
+            functions[action.action] = 'settle(bytes32,address)'
+            types += ['address']; args += [actor if action.action == 'claim' else action.deposit_address]
         tx = {'from': actor, 'to': self.settings.contract, 'data': calldata(functions[action.action], types, args), 'value': '0x0', 'chainId': hex(self.settings.chain_id)}
         approval = None
         if action.action == 'fund':

@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
-from .domain import evm_address, near_testnet
+from .domain import evm_address
 
 class ChallengeInput(BaseModel):
     address: str
@@ -21,7 +21,6 @@ class LinkInput(BaseModel):
     delivery_seconds: int = Field(default=604800, ge=3600, le=7776000)
     inspection_seconds: int = Field(default=172800, ge=3600, le=2592000)
     webhook_url: str | None = Field(default=None, max_length=512)
-    _payout = field_validator('payout_address')(near_testnet)
 
     @field_validator('title')
     @classmethod
@@ -40,7 +39,7 @@ class QuoteInput(BaseModel):
     refund_address: str = Field(max_length=256)
 
 class ActionInput(BaseModel):
-    action: Literal['create', 'fund', 'deliver', 'approve', 'release', 'refund', 'cancel', 'dispute', 'vote', 'settle']
+    action: Literal['create', 'fund', 'deliver', 'approve', 'release', 'refund', 'cancel', 'dispute', 'vote', 'settle', 'claim']
     proof: str = Field(default='', max_length=4000)
     buyer_bps: int = Field(default=10000, ge=0, le=10000)
     deposit_address: str = Field(default='', max_length=256)

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, Text, ForeignKey, create_engine
+from sqlalchemy import BigInteger, String, Integer, Text, ForeignKey, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from .config import database_url, ROOT
 
@@ -69,6 +69,25 @@ class Checkout(Base):
     purpose: Mapped[str] = mapped_column(String(12), default='instant')
     updated_at: Mapped[str] = mapped_column(String(40), default=timestamp)
     raw_status: Mapped[str] = mapped_column(Text, default='{}')
+
+class MayaDeposit(Base):
+    __tablename__ = 'maya_deposits'
+    checkout_id: Mapped[str] = mapped_column(ForeignKey('checkout_sessions.deposit_address'), primary_key=True)
+    vault: Mapped[str] = mapped_column(String(42))
+    memo: Mapped[str] = mapped_column(String(512))
+    receiver: Mapped[str] = mapped_column(String(100))
+    amount: Mapped[int] = mapped_column(BigInteger)
+    expiry: Mapped[int] = mapped_column(BigInteger)
+    first_block: Mapped[int] = mapped_column(BigInteger)
+    deposit_key: Mapped[str] = mapped_column(String(64), unique=True)
+    source_tx: Mapped[str | None] = mapped_column(String(66), unique=True, nullable=True)
+    source_nonce: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+class MayaActiveCheckout(Base):
+    __tablename__ = 'maya_active_checkouts'
+    link_id: Mapped[str] = mapped_column(ForeignKey('payment_links.id'), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(42), primary_key=True)
+    checkout_id: Mapped[str] = mapped_column(ForeignKey('checkout_sessions.deposit_address'), unique=True)
 
 class Evidence(Base):
     __tablename__ = 'evidence'

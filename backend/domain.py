@@ -43,7 +43,7 @@ def content_hash(text):
 def payout_hash(address):
     return content_hash(address)
 
-def escrow_actions(link, actor, now):
+def escrow_actions(link, actor, now, shielded=False):
     actions = []
     if link.state == 'CREATED':
         if actor == link.merchant:
@@ -67,5 +67,5 @@ def escrow_actions(link, actor, now):
     elif link.state == 'DISPUTED' and actor in {link.buyer, link.merchant, link.arbiter}:
         actions += ['evidence', 'vote']
     if actor == link.merchant and int(link.merchant_claim) > 0:
-        actions.append('settle')
+        actions.append('claim' if shielded else 'settle')
     return actions

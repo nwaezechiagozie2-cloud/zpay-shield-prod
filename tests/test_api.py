@@ -19,6 +19,24 @@ def sign_in(client,evm,index=0):
     assert response.status_code == 200, response.text
     return challenge,signature
 
+def bind_evm_rpc(app, evm, chain_id):
+    async def rpc(method, params):
+        if method == 'eth_chainId':
+            return hex(chain_id)
+        if method == 'eth_getCode':
+            return evm.tester.get_code(params[0])
+        if method == 'eth_blockNumber':
+            return hex(evm.tester.get_block_by_number('latest')['number'])
+        if method == 'eth_call':
+            tx = {**params[0], 'from': evm.merchant}
+            block = params[1] if params[1] == 'latest' else int(params[1], 16)
+            return evm.tester.call(tx, block_number=block)
+        if method == 'eth_getBlockByNumber':
+            block = params[0] if params[0] == 'latest' else int(params[0], 16)
+            return {'timestamp': hex(evm.tester.get_block_by_number(block)['timestamp'])}
+        raise AssertionError(method)
+    app.state.chain.rpc = rpc
+
 @pytest.fixture
 def application(tmp_path,evm):
     state = {'status':'PENDING_DEPOSIT','quote':None,'counter':0,'requests':[]}
@@ -38,17 +56,7 @@ def application(tmp_path,evm):
     upstream=httpx.AsyncClient(transport=httpx.MockTransport(transport))
     settings=replace(Settings(),database_url=f'sqlite:///{tmp_path}/test.db',contract=evm.vault.lower(),token=evm.token.lower(),sync_seconds=0,confirmations=1,app_url='http://testserver')
     application=create_app(settings,upstream)
-    async def rpc(method,params):
-        if method=='eth_chainId':return hex(11155111)
-        if method=='eth_getCode':return evm.tester.get_code(params[0])
-        if method=='eth_blockNumber':return hex(evm.tester.get_block_by_number('latest')['number'])
-        if method=='eth_call':
-            tx={**params[0],'from':evm.merchant}
-            block=params[1] if params[1]=='latest' else int(params[1],16)
-            return evm.tester.call(tx,block_number=block)
-        if method=='eth_getBlockByNumber':return {'timestamp':hex(evm.tester.get_block_by_number('latest')['timestamp'])}
-        raise AssertionError(method)
-    application.state.chain.rpc=rpc
+    bind_evm_rpc(application, evm, 11155111)
     with TestClient(application) as client:
         yield application,client,state
 
