@@ -214,11 +214,18 @@ def create_app(settings=None, http_client=None):
         nonce = secrets.token_hex(16)
         now = int(time.time())
         domain = urlparse(settings.app_url).netloc
-        message = f'{domain} requests your signature to sign in to ZPay Shield.\n\nWallet: {body.address}\nChain ID: {settings.chain_id}\nNonce: {nonce}\nExpires: {now + 300}\n\nThis signature does not authorize a transaction or transfer funds.'
+        expires = now + 300
+        expires_at = datetime.fromtimestamp(expires, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        message = (
+            f'Sign in to ZPay Shield at {domain}.\n\n'
+            f'Wallet: {body.address}\nNetwork: {settings.chain_name}\n'
+            f'Sign-in code: {nonce}\nValid until: {expires_at}\n\n'
+            'Signing in is free.'
+        )
         with Session() as db:
             # Bound outstanding challenges per address.
             db.execute(delete(Challenge).where(Challenge.address == body.address))
-            db.add(Challenge(nonce=nonce, address=body.address, message=message, expires=now + 300)); db.commit()
+            db.add(Challenge(nonce=nonce, address=body.address, message=message, expires=expires)); db.commit()
         return {'nonce': nonce, 'message': message}
 
     @app.post('/api/auth/verify')

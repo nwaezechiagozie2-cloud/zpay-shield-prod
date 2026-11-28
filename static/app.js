@@ -3,23 +3,82 @@
 const S = { config: null, address: null, tokens: [], dashboard: null, link: null, checkout: null, mode: 'escrow', busy: false };
 const app = document.getElementById('app');
 const walletButton = document.getElementById('wallet-button');
+const walletLabel = document.getElementById('wallet-label');
+const walletAddress = document.getElementById('wallet-address');
 const dialog = document.getElementById('action-dialog');
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const short = value => value ? `${value.slice(0, 7)}…${value.slice(-5)}` : 'Not assigned';
 const money = value => Number(value || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-const tag = (state, mode) => `<span class="tag ${['RELEASED','SUCCESS'].includes(state) ? 'success' : ['DISPUTED','FAILED','REFUNDED'].includes(state) ? 'error' : mode === 'escrow' ? 'escrow' : ''}">${escape(state.replaceAll('_',' '))}</span>`;
-const date = seconds => seconds ? new Date(seconds * 1000).toLocaleString() : 'Starts after funding';
+const date = seconds => new Date(seconds * 1000).toLocaleString();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const assetSymbol = asset => asset === 'ZEC.ZEC' ? 'ZEC' : asset.includes('wnear') ? 'wNEAR' : 'USDC';
 const terminalSwapStates = ['SUCCESS', 'REFUNDED', 'FAILED'];
 
-async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {method, credentials: 'same-origin', headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const detail = Array.isArray(data.detail) ? data.detail.map(x => x.msg).join('; ') : data.detail;
-    throw new Error(detail || `Request failed (${response.status}).`);
+function tag(label, state) {
+  const tone = ['RELEASED', 'SUCCESS'].includes(state) ? 'success' : ['DISPUTED', 'FAILED'].includes(state) ? 'error' : '';
+  return `<span class="tag ${tone}">${escape(label)}</span>`;
+}
+
+const fieldMessages = {
+  title: 'Enter a name for the payment.',
+  amount_usd: 'Enter a payment amount from 0.01 to 1,000,000 with up to two decimal places.',
+  payout_address: 'Check the receiving wallet address and try again.',
+  arbiter: 'Enter the reviewer’s Ethereum wallet address.',
+  delivery_seconds: 'Enter a delivery time from 1 to 90 days.',
+  inspection_seconds: 'Enter a review time from 1 to 720 hours.',
+  webhook_url: 'Check the link for store updates.',
+  content: 'Enter at least three characters and keep your note under 4,000 characters.',
+  tx_hash: 'Copy the full payment reference from your wallet.',
+};
+
+const paymentErrors = [
+  [/Arbiter must be a different|Add a distinct arbiter|distinct arbiter address/, 'Choose a reviewer with a different wallet from the buyer and seller.'],
+  [/undeployed drafts/, 'You can change the reviewer while the invoice is a draft.'],
+  [/valid nonzero Ethereum address/, 'Enter a valid Ethereum wallet address.'],
+  [/NEAR testnet account|NEAR testnet payout/, 'Use a NEAR testnet wallet address.'],
+  [/refund addresses|refundTo is not valid/, 'Use a refund address on the same network as your payment.'],
+  [/Sapling|Zcash address|Unified Address/, 'Check your Zcash receiving address. Your wallet may offer a compatible address starting with zs1.'],
+  [/Webhooks require|Webhook hostname|Webhook destinations/, 'Use a public HTTPS link for store updates.'],
+  [/valid transaction hash|Invalid Ethereum transaction hash/, 'Check the payment reference you copied from your wallet.'],
+  [/Quote has expired|quote expired|Quote is expired|vault rotated/i, 'The payment amount has expired or changed. Check the invoice before trying again.'],
+  [/already has a deposit|different deposit transaction|transaction is already tracked/, 'There’s already a payment being checked. Refresh the page to see its status.'],
+  [/not visible on Ethereum yet/, 'We haven’t seen your payment yet. Wait a moment, then try the same payment reference.'],
+  [/does not match the quoted|amount does not match the released/, 'The payment details have changed. Refresh and check the amount again.'],
+  [/Choose an asset|escrow token on Ethereum Sepolia/, 'Choose the payment currency shown on the invoice.'],
+  [/merchant can settle|Merchant wallet required/, 'Connect the seller’s wallet to continue.'],
+  [/must release escrow first|Claim released USDC|Claim the released USDC/, 'The seller can continue after the held payment is released.'],
+  [/Evidence is only visible|participants in an open dispute/, 'Only the people involved in the order can share or see these details.'],
+  [/delivery metadata|delivery evidence before/i, 'Check the delivery details and try again after your wallet confirmation.'],
+  [/action is not available|order terms do not match/i, 'This step isn’t available right now. Refresh the order and check which wallet is connected.'],
+  [/deployment is not configured|configured escrow bytecode|token does not match configured|requires a 6-decimal/i, 'Buyer protection is unavailable right now.'],
+  [/RPC must connect/, 'The payment network is unavailable right now. Try again shortly.'],
+  [/wallet needs more Ethereum mainnet USDC|not enough funds|insufficient funds/i, 'Check that your wallet has enough for the payment and network fee.'],
+  [/request a settlement quote|already created|created concurrently/i, 'Refresh to see your latest payment details.'],
+  [/checkout belongs to another wallet/i, 'Connect the wallet you used for this payment.']
+];
+
+function apiError(path, status, detail) {
+  if (status >= 500) return 'ZPay is having trouble loading this right now. Try again shortly.';
+  if (status === 401) return path.endsWith('/verify') ? 'Open your wallet and try signing in again.' : 'Connect your wallet to continue.';
+  if (status === 404) return path.startsWith('/api/status') ? 'We couldn’t find this payment. Check your wallet and invoice.' : 'We couldn’t find this invoice. Check the link and try again.';
+  if (Array.isArray(detail)) return fieldMessages[detail[0]?.loc?.at(-1)] ?? 'Check the information you entered and try again.';
+  if (typeof detail === 'string') {
+    const minimum = detail.match(/(?:This quote requires at least|minimum amount is)\s+([\d,.]+)\s+([a-z][a-z\d]{0,9})\b/i);
+    if (minimum) return `The minimum payment is ${minimum[1]} ${minimum[2]}.`;
+    const message = paymentErrors.find(([pattern]) => pattern.test(detail));
+    if (message) return message[1];
   }
+  if (path.endsWith('/quote')) return 'We couldn’t get a payment amount. Check the amount and wallet addresses, then try again.';
+  if (path.endsWith('/transaction')) return 'We couldn’t get this ready for your wallet. Refresh the order and try again.';
+  if (path.endsWith('/sync')) return 'We couldn’t refresh this order. Try again in a moment.';
+  return 'Something went wrong. Check your details and try again.';
+}
+
+async function api(path, method = 'GET', body) {
+  const response = await fetch(path, {method, credentials: 'same-origin', headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined})
+    .catch(() => { throw new Error('Check your internet connection and try again.'); });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(apiError(path, response.status, data?.detail));
   return data;
 }
 
@@ -33,7 +92,11 @@ function toast(message, error = false) {
 }
 
 function updateWallet() {
-  walletButton.textContent = S.address ? `${short(S.address)} · Disconnect` : 'Connect wallet';
+  walletLabel.textContent = S.address ? 'Disconnect' : 'Connect wallet';
+  walletAddress.hidden = !S.address;
+  walletAddress.textContent = S.address ? short(S.address) : '';
+  walletButton.setAttribute('aria-label', S.address ? `Disconnect wallet ${short(S.address)}` : 'Connect wallet');
+  walletButton.classList.toggle('connected', Boolean(S.address));
 }
 
 function walletProvider() {
@@ -72,23 +135,35 @@ async function walletAccountsChanged(accounts) {
 }
 
 async function ensureNetwork(provider) {
-  const chain = await provider.request({method:'eth_chainId'});
+  const chain = await walletRequest(provider, 'eth_chainId');
   const target = '0x' + S.config.chain_id.toString(16);
-  if (chain.toLowerCase() !== target) await provider.request({method:'wallet_switchEthereumChain', params:[{chainId:target}]});
+  if (chain.toLowerCase() !== target) {
+    await walletRequest(provider, 'wallet_switchEthereumChain', [{chainId: target}], `Switch to ${S.config.chain_name} in your wallet and try again.`);
+  }
+}
+
+async function walletRequest(provider, method, params, fallback = 'Open your wallet, check the selected account, and try again.') {
+  try {
+    return await provider.request({method, params});
+  } catch (error) {
+    if (error?.code === 4001 || /user (rejected|denied|cancel)/i.test(error?.message)) throw new Error('You cancelled the request in your wallet.');
+    if (/insufficient funds|gas required/i.test(error?.message)) throw new Error('Check your balance and leave enough ETH to cover the network fee.');
+    throw new Error(fallback);
+  }
 }
 
 async function connect() {
   if (S.address) return disconnectWallet();
   const provider = walletProvider();
-  if (!provider) throw new Error('Open ZPay in Phantom’s mobile browser or use an Ethereum wallet extension.');
-  const accounts = await provider.request({method:'eth_requestAccounts'});
+  if (!provider) throw new Error('On a phone, open ZPay inside Phantom. On a computer, open it with a wallet like MetaMask.');
+  const accounts = await walletRequest(provider, 'eth_requestAccounts');
   const address = accounts[0]?.toLowerCase();
   if (!address) throw new Error('Unlock your wallet and choose an Ethereum account.');
   const challenge = await api('/api/auth/challenge', 'POST', {address});
   const messageHex = '0x' + Array.from(new TextEncoder().encode(challenge.message), byte => byte.toString(16).padStart(2,'0')).join('');
-  const signature = await provider.request({method:'personal_sign', params:[messageHex, address]});
+  const signature = await walletRequest(provider, 'personal_sign', [messageHex, address]);
   const verified = await api('/api/auth/verify', 'POST', {nonce:challenge.nonce, signature});
-  S.address = verified.address; updateWallet(); toast('Wallet connected. Sign-in does not transfer funds.'); await loadRoute();
+  S.address = verified.address; updateWallet(); toast('Wallet connected.'); await loadRoute();
 }
 
 function requireWallet() {
@@ -111,28 +186,28 @@ function ask(title, content, confirmLabel = 'Continue in wallet') {
 
 async function sendTransaction(tx) {
   const provider = walletProvider();
-  if (!provider) throw new Error('Open ZPay in your wallet browser to sign this transaction.');
-  const availableAccounts = await provider.request({method:'eth_accounts'});
-  if (!availableAccounts.length) await provider.request({method:'eth_requestAccounts'});
+  if (!provider) throw new Error('Open this page inside your wallet to confirm.');
+  const availableAccounts = await walletRequest(provider, 'eth_accounts');
+  if (!availableAccounts.length) await walletRequest(provider, 'eth_requestAccounts');
   await ensureNetwork(provider);
-  const accounts = await provider.request({method:'eth_accounts'});
+  const accounts = await walletRequest(provider, 'eth_accounts');
   const sender = tx.from.toLowerCase();
-  if (accounts[0]?.toLowerCase() !== sender || S.address !== sender) throw new Error('Select the Ethereum account you signed in with, then try again.');
+  if (accounts[0]?.toLowerCase() !== sender || S.address !== sender) throw new Error('Select the wallet you used to sign in, then try again.');
   const {chainId, ...request} = tx;
-  return provider.request({method:'eth_sendTransaction', params:[request]});
+  return walletRequest(provider, 'eth_sendTransaction', [request], 'Your wallet couldn’t complete this request. Check its activity before trying again.');
 }
 
 async function waitReceipt(hash) {
   for (let i = 0; i < 120; i++) {
     const receipt = await api('/api/transactions/' + hash);
     if (receipt.confirmed) {
-      if (!receipt.success) throw new Error('Transaction reverted. No escrow state change was confirmed.');
+      if (!receipt.success) throw new Error('The request failed in your wallet. Check your balance and refresh the order.');
       return receipt;
     }
-    if (i % 5 === 0) toast(`Waiting for confirmation: ${short(hash)} (${receipt.confirmations} confirmed blocks)`);
+    if (i % 5 === 0) toast('Waiting for your payment or change to be confirmed…');
     await sleep(2500);
   }
-  throw new Error(`Transaction is still pending. You can refresh later. Hash: ${hash}`);
+  throw new Error('This is taking longer than usual. Check your wallet activity before trying again.');
 }
 
 async function loadTokens() {
@@ -140,155 +215,391 @@ async function loadTokens() {
   S.tokens = (await api('/api/tokens')).tokens;
 }
 
+const orderLabels = {
+  FUNDED: 'Money held',
+  DELIVERED: 'Ready for review',
+  RELEASED: 'Released to seller',
+  REFUNDED: 'Refunded',
+  DISPUTED: 'In dispute'
+};
+const paymentLabels = {
+  PENDING_DEPOSIT: 'Waiting for payment',
+  KNOWN_DEPOSIT_TX: 'Checking payment',
+  INCOMPLETE_DEPOSIT: 'Partially paid',
+  PROCESSING: 'Payment in progress',
+  SUCCESS: 'Payment received',
+  REFUNDED: 'Refunded',
+  FAILED: 'Payment failed'
+};
+const paymentNetworks = {
+  eth: 'Ethereum Sepolia',
+  near: 'NEAR testnet',
+  base: 'Base testnet',
+  arb: 'Arbitrum testnet',
+  bsc: 'BNB Chain testnet',
+  aurora: 'Aurora testnet',
+  sol: 'Solana testnet'
+};
+const notificationLabels = {
+  'escrow.created': 'Order ready',
+  'escrow.funded': 'Buyer paid',
+  'escrow.delivered': 'Order delivered',
+  'escrow.disputed': 'Dispute opened',
+  'escrow.released': 'Money released',
+  'escrow.refunded': 'Buyer refunded',
+  'payment.succeeded': 'Payment received'
+};
+const modeLabel = mode => mode === 'escrow' ? 'Buyer protection' : 'Instant payment';
+const usdc = amount => (Number(amount || 0) / 1e6).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 6}) + ' USDC';
+const invoiceAmount = link => S.config.shielded_payouts ? `${money(link.amount_usd)} USDC` : `$${money(link.amount_usd)}`;
+
+function orderStatus(link) {
+  if (link.state === 'CREATED') return link.onchain ? 'Ready for payment' : 'Draft';
+  if (link.state === 'RELEASED' && Number(link.merchant_claim) > 0) return 'Ready to collect';
+  return orderLabels[link.state] ?? 'Order in progress';
+}
+
+function createButtonText() {
+  if (!S.address) return 'Connect wallet to continue';
+  return S.mode === 'escrow' ? 'Save draft' : 'Create payment link';
+}
+
 function creationForm() {
-  return `<section class="panel" id="create-link">
-    <div class="panel-heading"><h2>Create a payment link</h2><p class="hint">One invoice. Clear terms. Your payout address.</p></div>
-    <div class="segmented" aria-label="Checkout mode"><button type="button" data-mode="escrow" class="${S.mode === 'escrow' ? 'active' : ''}">Protected escrow</button><button type="button" data-mode="instant" class="${S.mode === 'instant' ? 'active' : ''}">Instant checkout</button></div>
+  const shielded = S.config.shielded_payouts;
+  return `<section class="panel" id="create-link" aria-labelledby="create-title">
+    <div class="panel-heading">
+      <h2 id="create-title">Create a payment link</h2>
+      ${!S.address ? '<p class="hint">Your wallet lets you sign in. Payments go to the address you enter below.</p>' : ''}
+    </div>
+    <div class="segmented" role="group" aria-label="Payment type">
+      <button type="button" data-mode="escrow" aria-pressed="${S.mode === 'escrow'}">Buyer protection</button>
+      <button type="button" data-mode="instant" aria-pressed="${S.mode === 'instant'}">Instant payment</button>
+    </div>
     <form id="create-form">
-      <div class="fields"><div class="field"><label for="title">Invoice title</label><input id="title" name="title" required minlength="2" maxlength="160" placeholder="Design project — first milestone"></div><div class="field"><label for="amount">Amount (${S.config.shielded_payouts ? 'USDC' : 'USD'})</label><input id="amount" name="amount_usd" type="number" min="0.01" max="1000000" step="0.01" value="1.00" required></div></div>
-      <div class="field"><label for="payout">${S.config.shielded_payouts ? 'Shielded Zcash payout address' : 'NEAR testnet payout account'}</label><input id="payout" name="payout_address" class="mono" placeholder="${S.config.shielded_payouts ? 'u1… or zs1…' : 'your-account.testnet'}" required><p class="hint">${S.config.shielded_payouts ? 'Use a Unified Address with a Sapling receiver or a Sapling address.' : 'Sandbox swaps settle into test USDC or wNEAR.'}</p></div>
-      <div id="escrow-fields" ${S.mode !== 'escrow' ? 'hidden' : ''}>
-        <div class="fields"><div class="field"><label for="delivery-days">Delivery window (days)</label><input id="delivery-days" name="delivery_days" type="number" value="7" min="1" max="90"></div><div class="field"><label for="inspection-hours">Inspection window (hours)</label><input id="inspection-hours" name="inspection_hours" type="number" value="48" min="1" max="720"></div></div>
-        <div class="field"><label for="arbiter">Arbiter wallet <span class="muted">· optional for drafts</span></label><input id="arbiter" name="arbiter" class="mono" placeholder="0x…"><p class="hint">Add a separate arbiter before creating the escrow on-chain.</p></div>
-        <div class="notice neutral">USDC stays locked during delivery. The buyer can approve, dispute, or reclaim funds after a missed deadline.</div>
+      <div class="fields amount-fields">
+        <div class="field"><label for="title">What’s it for?</label><input id="title" name="title" required minlength="2" maxlength="160" placeholder="Website design"></div>
+        <div class="field"><label for="amount">Amount (${shielded ? 'USDC' : 'USD'})</label><input id="amount" name="amount_usd" type="number" min="0.01" max="1000000" step="0.01" value="1.00" required></div>
       </div>
-      <details class="field"><summary class="muted">Optional settings</summary><div class="field"><label for="webhook">Merchant webhook URL</label><input id="webhook" name="webhook_url" placeholder="https://your-store.com/webhooks/zpay"></div></details>
+      <div class="field">
+        <label for="payout">${shielded ? 'Zcash receiving address' : 'NEAR testnet wallet address'}</label>
+        <input id="payout" name="payout_address" class="mono" placeholder="${shielded ? 'u1… or zs1…' : 'your-name.testnet'}" required maxlength="256" spellcheck="false" aria-describedby="receiving-help">
+        <p class="hint" id="receiving-help">${shielded ? 'Use a private receiving address from your Zcash wallet.' : 'This is where your test payment will arrive.'}</p>
+      </div>
+      <div id="escrow-fields" ${S.mode !== 'escrow' ? 'hidden' : ''}>
+        <div class="fields">
+          <div class="field"><label for="delivery-days">Days to deliver</label><input id="delivery-days" name="delivery_days" type="number" value="7" min="1" max="90" required></div>
+          <div class="field"><label for="inspection-hours">Hours to check the work</label><input id="inspection-hours" name="inspection_hours" type="number" value="48" min="1" max="720" required></div>
+        </div>
+        <div class="field">
+          <label for="arbiter">Dispute reviewer <span class="muted">· can be added later</span></label>
+          <input id="arbiter" name="arbiter" class="mono" placeholder="Reviewer’s wallet address" spellcheck="false" aria-describedby="reviewer-help">
+          <p class="hint" id="reviewer-help">Choose someone both sides trust to help if there’s a disagreement.</p>
+        </div>
+      </div>
+      <details class="optional"><summary>Automatic updates for your store</summary>
+        <div class="field"><label for="webhook">Where should ZPay send payment updates?</label><input id="webhook" name="webhook_url" type="url" maxlength="512" placeholder="https://your-store.com/payment-updates"></div>
+      </details>
       <div id="form-error" class="error-text" role="alert"></div>
-      <button class="button primary full" type="submit">${S.address ? S.mode === 'escrow' ? 'Create escrow draft ↗' : 'Create payment link ↗' : 'Connect wallet to create a link'}</button>
-    </form></section>`;
+      <button class="button primary full" type="submit" ${S.address ? '' : 'formnovalidate'}>${createButtonText()}</button>
+    </form>
+  </section>`;
 }
 
 function orderCard(link) {
-  const amount = S.config.shielded_payouts ? `${money(link.amount_usd)} USDC` : `$${money(link.amount_usd)}`;
-  return `<article class="order-card"><div class="row between"><span class="tag ${link.mode === 'escrow' ? 'escrow' : ''}">${link.mode === 'escrow' ? 'Protected escrow' : 'Instant'}</span>${tag(link.state,link.mode)}</div><h3 class="card-title">${escape(link.title)}</h3><div class="hint mono">${escape(link.id)}</div><div class="card-amount">${amount}</div><div class="card-bottom"><a class="text-link" href="/pay/${encodeURIComponent(link.id)}" data-nav>Open invoice ↗</a><button class="link-button" data-copy="${escape(location.origin + '/pay/' + link.id)}">Copy link</button></div></article>`;
+  return `<article class="order-card">
+    <div class="row between"><span class="order-kind">${modeLabel(link.mode)}</span>${link.mode === 'escrow' ? tag(orderStatus(link), link.state) : ''}</div>
+    <h3 class="card-title">${escape(link.title)}</h3>
+    <div class="card-amount">${invoiceAmount(link)}</div>
+    <div class="card-bottom">
+      <a class="text-link" href="/pay/${encodeURIComponent(link.id)}" data-nav>Open invoice <span aria-hidden="true">↗</span></a>
+      <button class="link-button" data-copy="${escape(location.origin + '/pay/' + link.id)}">Copy link</button>
+    </div>
+  </article>`;
 }
 
 function renderDashboard() {
-  const data = S.dashboard || {links:[], participating:[], ledger:[], webhooks:[], stats:{links:0, locked_usdc:'0', settled_count:0}};
-  app.innerHTML = `<section class="hero"><div><span class="eyebrow">Stablecoin escrow. Clear delivery terms.</span><h1>Pay with confidence.<br><em>Get paid on delivery.</em></h1><p class="intro">Create a crypto checkout with clear delivery terms. Keep USDC stable in escrow until the work is approved, then settle to your payout wallet.</p><div class="benefits"><span>Non-custodial escrow</span><span>Deadline refunds</span><span>Clear dispute rules</span></div><div class="stats"><div><div class="stat-label">USDC protected</div><div class="stat-value gold">${money(data.stats.locked_usdc)}</div></div><div><div class="stat-label">Payment links</div><div class="stat-value">${data.stats.links}</div></div><div><div class="stat-label">Settled payments</div><div class="stat-value">${data.stats.settled_count}</div></div></div></div>${creationForm()}</section>
-    <section class="section" id="orders"><div class="section-head"><div><h2>Your orders</h2><p>Track funding, delivery, inspection, and settlement.</p></div><button class="button secondary small" data-refresh>Refresh ↻</button></div>${data.links.length ? `<div class="orders-grid">${data.links.map(orderCard).join('')}</div>` : `<div class="empty">${S.address ? 'Your first payment link will appear here.' : 'Connect your wallet to see your invoices and protected orders.'}</div>`}</section>
-    ${data.participating.length ? `<section class="section"><div class="section-head"><h2>Orders you participate in</h2></div><div class="orders-grid">${data.participating.map(orderCard).join('')}</div></section>` : ''}
-    <section class="section" id="settlements"><div class="section-head"><div><h2>Settlement ledger</h2><p>Swap receipts are tracked independently from escrow release.</p></div>${S.address ? '<a href="/api/ledger.csv" class="button secondary small">Export CSV ↓</a>' : ''}</div>${data.ledger.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Input</th><th>Output</th><th>Status</th><th>${S.config.shielded_payouts ? 'Checkout' : 'Deposit'}</th></tr></thead><tbody>${data.ledger.map(row=>`<tr><td class="mono">${escape(row.link_id)}</td><td class="mono">${escape(row.amount_in_formatted)} ${escape(row.origin_symbol)}</td><td class="mono">${escape(row.amount_out_formatted)} ${assetSymbol(row.destination_asset)}</td><td>${tag(row.status)}</td><td class="mono">${escape(short(row.deposit_address))}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Confirmed swap receipts will appear here.</div>'}</section>
-    ${data.webhooks.length ? `<section class="section"><div class="section-head"><h2>Webhook delivery</h2><button class="button secondary small" data-webhook-secret>Show signing secret</button></div><div class="table-wrap"><table><thead><tr><th>Event</th><th>Status</th><th>Attempts</th></tr></thead><tbody>${data.webhooks.map(row=>`<tr><td>${escape(row.event)}</td><td>${row.delivered ? 'Delivered' : row.attempts >= 8 ? 'Failed after retries' : 'Pending retry'}${row.status_code !== null ? ` · HTTP ${row.status_code}` : ''}</td><td>${row.attempts}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
-    <section class="setup"><details><summary>${S.config.shielded_payouts ? 'Mainnet escrow deployment' : 'Testnet setup and escrow deployment'}</summary><p>Buyer, merchant, and arbiter must use different addresses.</p><p>Escrow contract <span class="mono">${escape(S.config.contract_address || 'Not configured yet')}</span></p><p>USDC contract <span class="mono">${escape(S.config.token_address)}</span></p><div class="row wrap"><button class="button secondary small" data-deploy>Deploy escrow from wallet</button>${S.config.faucet_url ? `<a class="text-link" href="${escape(S.config.faucet_url)}" target="_blank" rel="noopener noreferrer">Get Tidepool test tokens ↗</a>` : ''}</div><p>After deployment, set ESCROW_CONTRACT_ADDRESS in your configuration and restart the backend.</p><div id="deployment-result"></div></details></section>`;
+  const data = S.dashboard || {links: [], participating: [], ledger: [], webhooks: [], stats: {links: 0, locked_usdc: '0', settled_count: 0}};
+  const titles = new Map(data.links.map(link => [link.id, link.title]));
+  app.innerHTML = `
+    <section class="showcase" aria-labelledby="home-title">
+      <div class="showcase-top">
+        <span class="mode-label">${S.config.shielded_payouts ? 'Live payments' : 'Test payments only'}</span>
+        <a class="text-link" href="/#how-it-works" data-nav>How it works <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="orbits"></div><div class="orbit-light"></div><div class="dot-field"></div>
+        <div class="chrome-object"><span class="chrome-ring chrome-ring-back"></span><span class="chrome-ring chrome-ring-front"></span><span class="chrome-ring chrome-ring-loop"></span></div>
+      </div>
+      <div class="hero-content">
+        <h1 id="home-title"><span>Protected</span> <span>payments</span></h1>
+        <p>Share a payment link and give your buyer time to check the work before you get paid.</p>
+        <a class="button hero-cta" href="/#create-link" data-nav>Create a payment link <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+    <div class="section-divider" aria-hidden="true"></div>
+    <div class="dashboard-grid">
+      ${creationForm()}
+      <section class="overview" id="how-it-works" aria-labelledby="protection-title">
+        <h2 id="protection-title">How buyer protection works</h2>
+        <ol class="protection-list">
+          <li><strong>The buyer pays upfront</strong><p>The money is held while you do the work.</p></li>
+          <li><strong>You deliver the work</strong><p>The buyer has time to check it and raise a problem.</p></li>
+          <li><strong>You collect your payment</strong><p>The money is available after approval or once the review ends without a dispute.</p></li>
+        </ol>
+        ${S.address ? `<dl class="stats">
+          <div><dt>Money held</dt><dd>$${money(data.stats.locked_usdc)}</dd></div>
+          <div><dt>Payment links</dt><dd>${data.stats.links}</dd></div>
+          <div><dt>Payments received</dt><dd>${data.stats.settled_count}</dd></div>
+        </dl>` : ''}
+      </section>
+    </div>
+    <section class="section" id="orders">
+      <div class="section-head"><h2>Your orders</h2>${S.address ? '<button class="button secondary small" data-refresh>Refresh</button>' : ''}</div>
+      ${data.links.length ? `<div class="orders-grid">${data.links.map(orderCard).join('')}</div>` : `<div class="empty">${S.address ? 'Your orders will appear after you create a link.' : 'Connect your wallet to see your orders.'}</div>`}
+    </section>
+    ${data.participating.length ? `<section class="section"><div class="section-head"><h2>Orders you’re part of</h2></div><div class="orders-grid">${data.participating.map(orderCard).join('')}</div></section>` : ''}
+    <section class="section" id="settlements">
+      <div class="section-head"><h2>Payment history</h2>${S.address ? '<a href="/api/ledger.csv" class="button secondary small">Download payments <span aria-hidden="true">↓</span></a>' : ''}</div>
+      ${data.ledger.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Payment amount</th><th>Payout amount</th><th>Status</th></tr></thead><tbody>
+        ${data.ledger.map(receipt => `<tr><td><a class="text-link" href="/pay/${encodeURIComponent(receipt.link_id)}" data-nav>${escape(titles.get(receipt.link_id) || 'Open invoice')}</a></td><td>${escape(receipt.amount_in_formatted)} ${escape(receipt.origin_symbol)}</td><td>${receipt.status === 'SUCCESS' ? `${escape(receipt.amount_out_formatted)} ${assetSymbol(receipt.destination_asset)}` : '—'}</td><td>${tag(paymentLabels[receipt.status] ?? 'Checking payment', receipt.status)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="empty">Your payments will appear here.</div>'}
+    </section>
+    ${data.webhooks.length ? `<section class="section">
+      <div class="section-head"><h2>Store updates</h2><button class="button secondary small" data-webhook-secret>Show verification key</button></div>
+      <div class="table-wrap"><table><thead><tr><th>Update</th><th>Status</th><th>Attempts</th></tr></thead><tbody>
+      ${data.webhooks.map(row => `<tr><td>${notificationLabels[row.event] ?? 'Payment update'}</td><td>${row.delivered ? 'Sent' : row.attempts >= 8 ? 'Couldn’t send' : 'Waiting to retry'}</td><td>${row.attempts}</td></tr>`).join('')}
+      </tbody></table></div>
+    </section>` : ''}
+    ${!S.config.escrow_configured ? `<section class="setup"><details><summary>Set up buyer protection for this site</summary>
+      <p>This step is for whoever manages this ZPay site. It only needs to be done once.</p>
+      <button class="button secondary small" data-deploy>Set up buyer protection</button>
+      <div id="deployment-result"></div>
+    </details></section>` : ''}`;
 }
 
 function invoiceSummary(link) {
-  if (S.config.shielded_payouts) return `<aside class="invoice">
-    <span class="tag ${link.mode === 'escrow' ? 'escrow' : ''}">${link.mode === 'escrow' ? 'Protected escrow' : 'Instant checkout'}</span>
-    <h1>${escape(link.title)}</h1><div class="invoice-amount">${money(link.amount_usd)} USDC</div>
-    <dl class="invoice-meta"><div><dt>Merchant signing wallet</dt><dd>${escape(short(link.merchant))}</dd></div>
-    <div><dt>Payout</dt><dd>Shielded ZEC via MAYAChain</dd></div>
-    ${link.payout_address ? `<div><dt>Sapling recipient</dt><dd class="copybox">${escape(link.payout_address)}</dd></div>` : ''}
-    ${link.mode === 'escrow' ? `<div><dt>Delivery window</dt><dd>${link.delivery_seconds / 86400} days after funding</dd></div><div><dt>Inspection window</dt><dd>${link.inspection_seconds / 3600} hours after delivery</dd></div>` : ''}</dl>
-    <p class="hint">MAYAChain’s public swap records include the destination and payout amount.</p>
+  const payout = link.payout_address ? escape(link.payout_address) : 'Private Zcash address';
+  return `<aside class="invoice">
+    <span class="tag">${modeLabel(link.mode)}</span>
+    <h1>${escape(link.title)}</h1>
+    <div class="invoice-amount">${invoiceAmount(link)}</div>
+    <p class="muted">${link.mode === 'escrow' ? 'The buyer has time to check the work before the seller gets paid.' : 'The seller gets paid as soon as the payment is processed.'}</p>
+    <dl class="invoice-meta">
+      <div><dt>Seller’s sign-in wallet</dt><dd class="mono">${escape(short(link.merchant))}</dd></div>
+      <div><dt>Receiving address</dt><dd>${payout}</dd></div>
+      ${link.mode === 'escrow' ? `
+        <div><dt>Time to deliver</dt><dd>${duration(link.delivery_seconds)} after payment</dd></div>
+        <div><dt>Time to check the work</dt><dd>${duration(link.inspection_seconds)} after delivery</dd></div>
+        ${link.buyer ? `<div><dt>Buyer’s wallet</dt><dd class="mono">${escape(short(link.buyer))}</dd></div>` : ''}
+        <div><dt>Dispute reviewer</dt><dd class="mono">${escape(short(link.arbiter))}</dd></div>` : ''}
+      ${S.config.fee_bps ? `<div><dt>ZPay fee</dt><dd>${S.config.fee_bps / 100}% when the seller is paid</dd></div>` : ''}
+    </dl>
+    ${S.config.shielded_payouts ? '<p class="hint">Public payment records can show the receiving address and amount.</p>' : ''}
   </aside>`;
-  return `<aside class="invoice"><span class="tag ${link.mode === 'escrow' ? 'escrow' : ''}">${link.mode === 'escrow' ? 'Buyer protection included' : 'Instant crypto checkout'}</span><h1>${escape(link.title)}</h1><div class="invoice-amount">$${money(link.amount_usd)}</div><p class="muted">${link.mode === 'escrow' ? 'Held in USDC until approved or resolved.' : 'Converted and paid to the merchant on deposit.'}</p><dl class="invoice-meta"><div><dt>Merchant signing wallet</dt><dd>${escape(short(link.merchant))}</dd></div><div><dt>Sandbox payout</dt><dd>${escape(link.payout_address)}</dd></div>${link.mode === 'escrow' ? `<div><dt>Delivery window</dt><dd>${link.delivery_seconds / 86400} days after funding</dd></div><div><dt>Inspection window</dt><dd>${link.inspection_seconds / 3600} hours after delivery</dd></div><div><dt>Arbiter</dt><dd>${escape(short(link.arbiter))}</dd></div>` : ''}<div><dt>Application swap fee</dt><dd>${S.config.fee_bps / 100}% · charged only on settlement</dd></div></dl><div class="notice neutral">Testnet funds only. Sandbox settlement is into NEAR testnet USDC/wNEAR.</div></aside>`;
+}
+
+function duration(seconds) {
+  const unit = seconds % 86400 === 0 ? 'day' : 'hour';
+  const value = seconds / (unit === 'day' ? 86400 : 3600);
+  return new Intl.NumberFormat('en-US', {style: 'unit', unit, unitDisplay: 'long', maximumFractionDigits: 2}).format(value);
 }
 
 const stateDescriptions = {
-  CREATED:'The invoice is ready. Funding becomes available after the merchant creates the order on-chain.',
-  FUNDED:'The buyer’s USDC is locked. The delivery deadline is now running.',
-  DELIVERED:'Delivery has been submitted. The buyer can approve or open a dispute during inspection.',
-  RELEASED:'Inspection or a resolution released the merchant’s claim. The merchant can now sign a fresh settlement swap.',
-  REFUNDED:'The order was cancelled, expired, or resolved with a full buyer refund.',
-  DISPUTED:'Auto-release is paused. Submit evidence and agree on a split, or resolve with the arbiter.'
+  FUNDED: 'The money is held. The seller can now start the work.',
+  DELIVERED: 'The buyer can accept the work or raise a dispute before the review ends.',
+  RELEASED: 'The money has been released for the seller to receive.',
+  REFUNDED: 'Any money paid for this order has been returned to the buyer’s wallet.',
+  DISPUTED: 'The money stays held until two of the buyer, seller, and reviewer agree on how to split it.'
 };
-const actionNames = {create:'Create escrow on-chain',fund:'Lock USDC in escrow',deliver:'Mark as delivered',approve:'Approve & release',release:'Release after inspection',refund:'Claim deadline refund',cancel:'Cancel & refund',dispute:'Open dispute',vote:'Propose / approve split',settle:'Settle to payout wallet',claim:'Claim USDC to merchant wallet'};
+const actionNames = {
+  create: 'Get invoice ready',
+  fund: 'Pay with buyer protection',
+  deliver: 'Mark as delivered',
+  approve: 'Accept work and pay',
+  release: 'Release payment',
+  refund: 'Return money to buyer',
+  cancel: 'Cancel order',
+  dispute: 'Open dispute',
+  vote: 'Vote on refund',
+  settle: 'Collect payment',
+  claim: 'Send USDC to my wallet'
+};
+
+function orderDescription(link) {
+  if (link.state === 'CREATED') {
+    if (!S.config.escrow_configured) return 'Buyer protection is being set up. Your invoice is saved as a draft.';
+    if (link.onchain) return S.address === link.merchant ? 'Share the link with your buyer so they can pay.' : 'Your money will be held while the seller does the work.';
+    if (S.address !== link.merchant) return 'You can pay once the seller finishes setting up this invoice.';
+    return link.arbiter ? 'Get this invoice ready so the buyer can pay.' : 'Add a dispute reviewer to get this invoice ready.';
+  }
+  if (link.state === 'RELEASED' && Number(link.merchant_claim) > 0) return 'The seller can now collect their payment.';
+  return stateDescriptions[link.state] ?? 'Refresh to see the latest update.';
+}
 
 function escrowPanel(link) {
-  const sequence = ['CREATED','FUNDED','DELIVERED','RELEASED'];
-  const progress = sequence.indexOf(link.state);
+  const states = ['CREATED', 'FUNDED', 'DELIVERED', 'RELEASED'];
+  const steps = ['Set up', 'Money held', 'Review', 'Released'];
+  const progress = link.state === 'DISPUTED' ? 2 : states.indexOf(link.state);
   const actions = link.actions ?? [];
-  return `<section class="panel"><div class="row between"><h2>Protected checkout</h2>${tag(link.state,'escrow')}</div><div class="timeline">${sequence.map((state,i)=>`<div class="timeline-step ${i <= progress ? 'done' : ''}"><span class="step-dot">${i+1}</span>${state.toLowerCase()}</div>`).join('')}</div><h3 class="status-title">${escape(link.state.toLowerCase().replace(/^./,x=>x.toUpperCase()))}</h3><p class="muted">${S.config.shielded_payouts && link.state === 'RELEASED' ? 'The merchant can claim the USDC and swap it for shielded ZEC from their wallet.' : stateDescriptions[link.state]}</p>
-    ${!S.config.escrow_configured ? '<div class="notice">The merchant can keep this as a draft until an escrow contract is configured.</div>' : ''}
-    ${!link.arbiter && link.state === 'CREATED' ? '<div class="notice">Add an arbiter wallet before creating the order on-chain.</div>' : ''}
-    ${link.state === 'CREATED' && S.address === link.merchant ? '<div class="notice neutral">You’re viewing this as the merchant. Open the invoice with a separate buyer account to fund it.</div>' : ''}
-    ${link.delivery_deadline ? `<div class="receipt-row"><span class="muted">Delivery deadline</span><span>${date(link.delivery_deadline)}</span></div>` : ''}
-    ${link.inspection_deadline ? `<div class="receipt-row"><span class="muted">Inspection deadline</span><span>${date(link.inspection_deadline)}</span></div>` : ''}
-    ${link.buyer ? `<div class="receipt-row"><span class="muted">Buyer</span><span>${escape(short(link.buyer))}</span></div>` : ''}
-    ${BigInt(link.merchant_claim || '0') > 0n ? `<div class="receipt-row"><span class="muted">Merchant claim</span><span>${money(Number(link.merchant_claim) / 1e6)} USDC</span></div>` : ''}
-    ${BigInt(link.buyer_refund || '0') > 0n ? `<div class="receipt-row"><span class="muted">Returned to buyer</span><span>${money(Number(link.buyer_refund) / 1e6)} USDC</span></div>` : ''}
-    <div class="actions">${!S.address ? '<button class="button primary" data-connect>Connect wallet to continue</button>' : actions.filter(x=>x !== 'evidence').map(action=>`<button class="button ${['cancel','dispute'].includes(action) ? 'danger' : 'primary'}" data-action="${action}" ${!S.config.escrow_configured ? 'disabled' : ''}>${actionNames[action]}</button>`).join('')}${link.state === 'CREATED' && !link.onchain && S.address === link.merchant ? '<button class="button secondary" data-arbiter>Set arbiter</button>' : ''}</div>
-    ${S.config.escrow_configured && S.address ? '<button class="link-button" data-sync>Refresh on-chain state ↻</button>' : ''}
-    <p class="hint">Timeout release and refunds are permissionless transactions. Execution still requires a wallet transaction and gas.</p>
+  const merchant = S.address === link.merchant;
+  const canEditReviewer = merchant && link.state === 'CREATED' && !link.onchain;
+  const actionButtons = actions.filter(action => action !== 'evidence').map(action =>
+    `<button class="button ${action === 'cancel' ? 'danger' : action === 'dispute' ? 'secondary' : 'primary'}" data-action="${action}" ${!S.config.escrow_configured || (action === 'create' && !link.arbiter) ? 'disabled' : ''}>${actionNames[action]}</button>`
+  ).join('');
+  return `<section class="panel">
+    <div class="row between"><h2>Order status</h2>${tag(orderStatus(link), link.state)}</div>
+    ${progress >= 0 ? `<ol class="timeline" aria-label="Order progress">${steps.map((step, index) => `<li class="${index <= progress ? 'done' : ''}" ${index === progress ? 'aria-current="step"' : ''}><span class="step-dot" aria-hidden="true"></span>${step}</li>`).join('')}</ol>` : ''}
+    <p class="muted">${orderDescription(link)}</p>
+    ${link.delivery_deadline ? `<div class="receipt-row"><span>Deliver by</span><span>${date(link.delivery_deadline)}</span></div>` : ''}
+    ${link.inspection_deadline ? `<div class="receipt-row"><span>Review ends</span><span>${date(link.inspection_deadline)}</span></div>` : ''}
+    ${Number(link.merchant_claim) > 0 ? `<div class="receipt-row"><span>Seller can collect</span><span>${usdc(link.merchant_claim)}</span></div>` : ''}
+    ${Number(link.buyer_refund) > 0 ? `<div class="receipt-row"><span>Returned to buyer</span><span>${usdc(link.buyer_refund)}</span></div>` : ''}
+    <div class="actions">
+      ${S.address ? actionButtons : '<button class="button primary" data-connect>Connect wallet to continue</button>'}
+      ${canEditReviewer ? `<button class="button secondary" data-arbiter>${link.arbiter ? 'Change reviewer' : 'Add reviewer'}</button>` : ''}
+      ${merchant && link.state === 'CREATED' && link.onchain ? `<button class="button secondary" data-copy="${escape(location.origin + '/pay/' + link.id)}">Copy payment link</button>` : ''}
+      ${S.config.shielded_payouts && link.state === 'RELEASED' && merchant && (!S.checkout || canRequote(S.checkout)) ? '<button class="button secondary" data-quote-zec>Check Zcash payout</button>' : ''}
+    </div>
+    ${S.config.escrow_configured && S.address ? '<button class="link-button" data-sync>Refresh status</button>' : ''}
     <div id="evidence-list"></div>
-    ${actions.includes('evidence') ? '<form id="evidence-form"><div class="field"><label for="evidence-content">Dispute evidence</label><textarea id="evidence-content" name="content" maxlength="4000" required placeholder="Describe the issue, paste a tracking reference, or add a deliverable URL."></textarea></div><button class="button secondary" type="submit">Submit evidence</button></form>' : ''}
+    ${actions.includes('evidence') ? `<form id="evidence-form">
+      <div class="field"><label for="evidence-content">Details to share</label><textarea id="evidence-content" name="content" minlength="3" maxlength="4000" required placeholder="Describe what happened or share a link to the work."></textarea></div>
+      <button class="button secondary" type="submit">Share details</button>
+    </form>` : ''}
     ${S.checkout ? (S.config.shielded_payouts ? mayaReceipt(S.checkout) : swapReceipt(S.checkout)) : ''}
-    ${S.config.shielded_payouts && link.state === 'RELEASED' && S.address === link.merchant &&
-       (!S.checkout || canRequote(S.checkout)) ? '<button class="button primary" data-quote-zec>Get shielded ZEC quote</button>' : ''}
   </section>`;
 }
 
-function instantPanel(link) {
-  if (S.config.shielded_payouts) return `<section class="panel"><h2>Pay with Ethereum USDC</h2>
-    ${S.checkout ? mayaReceipt(S.checkout) : ''}
-    ${!S.checkout || canRequote(S.checkout) ? `<button class="button primary" data-quote-zec>${S.address ? 'Get shielded ZEC quote' : 'Connect wallet to get a quote'}</button>` : ''}
+function instantPanel() {
+  if (S.config.shielded_payouts) return `<section class="panel"><h2>Pay this invoice</h2>
+    ${S.checkout ? mayaReceipt(S.checkout) : '<p class="muted">Use USDC on Ethereum. The seller will receive Zcash.</p>'}
+    ${!S.checkout || canRequote(S.checkout) ? `<div class="actions"><button class="button primary" data-quote-zec>${S.address ? 'See payment amount' : 'Connect wallet to continue'}</button></div>` : ''}
   </section>`;
-  if (S.checkout) return `<section class="panel"><h2>Payment status</h2>${swapReceipt(S.checkout)}<div class="actions"><button class="button secondary" data-new-quote>New payment quote</button></div></section>`;
-  const tokens = S.tokens.filter(token=>['eth','near','base','arb','bsc','aurora','sol'].includes(token.blockchain));
-  return `<section class="panel"><h2>Choose your payment</h2><p class="muted">Request a live quote, then send the exact amount before it expires.</p>${!tokens.length ? '<div class="notice">Token list is unavailable. Refresh to retry the provider.</div>' : ''}<form id="quote-form"><div class="field"><label for="token">Payment token and network</label><select id="token" name="origin_asset">${tokens.map(token=>`<option value="${escape(token.assetId)}" ${token.blockchain === 'eth' && token.symbol === 'USDC' ? 'selected' : ''}>${escape(token.symbol)} · ${escape(token.blockchain === 'eth' ? 'Ethereum Sepolia' : token.blockchain + ' testnet')}</option>`).join('')}</select></div><div class="field"><label for="refund">Your source-network refund address</label><input id="refund" name="refund_address" class="mono" value="${escape(S.address || '')}" required><p class="hint">Refunds return to this wallet if the swap fails.</p></div><div class="notice neutral">Application fee: ${S.config.fee_bps / 100}%. Provider fees and spread are reflected in the quoted output. Your wallet calculates network gas before confirmation.</div><button class="button primary full" type="submit">${S.address ? 'Get live payment quote' : 'Connect wallet to get a quote'}</button></form></section>`;
+  if (S.checkout) return `<section class="panel"><h2>Payment details</h2>${swapReceipt(S.checkout)}
+    ${S.checkout.status === 'PENDING_DEPOSIT' || terminalSwapStates.includes(S.checkout.status) ? '<div class="actions"><button class="button secondary" data-new-quote>Start a new payment</button></div>' : ''}
+  </section>`;
+  const tokens = S.tokens.filter(token => Object.hasOwn(paymentNetworks, token.blockchain));
+  return `<section class="panel"><h2>Pay this invoice</h2>
+    <p class="muted">Choose what to pay with to see the exact amount and when to send it.</p>
+    ${!tokens.length ? '<div class="notice">Payment options are temporarily unavailable.</div><button class="button secondary" data-refresh>Try again</button>' : `
+      <form id="quote-form" class="invoice-meta">
+        <div class="field"><label for="token">Pay with</label><select id="token" name="origin_asset">${tokens.map(token => `<option value="${escape(token.assetId)}" ${token.blockchain === 'eth' && token.symbol === 'USDC' ? 'selected' : ''}>${escape(token.symbol)} · ${paymentNetworks[token.blockchain]}</option>`).join('')}</select></div>
+        <div class="field"><label for="refund">Wallet for refunds</label><input id="refund" name="refund_address" class="mono" value="${escape(S.address || '')}" required aria-describedby="refund-help"><p class="hint" id="refund-help">Use an address on the same network as your payment.</p></div>
+        <button class="button primary full" type="submit" ${S.address ? '' : 'formnovalidate'}>${S.address ? 'See payment amount' : 'Connect wallet to continue'}</button>
+      </form>`}
+  </section>`;
 }
 
 function canRequote(session) {
-  return ['FAILED','REFUNDED'].includes(session.status) ||
+  return ['FAILED', 'REFUNDED'].includes(session.status) ||
     session.status === 'PENDING_DEPOSIT' && new Date(session.deadline).getTime() <= Date.now();
+}
+
+function paymentReferenceForm() {
+  return `<details class="optional payment-reference" id="payment-lookup"><summary>Already sent the payment?</summary>
+    <form id="tx-form"><div class="field"><label for="tx-hash">Payment reference from your wallet</label><input id="tx-hash" name="tx_hash" class="mono" required placeholder="0x…"><p class="hint">Open the payment in your wallet and copy its reference.</p></div>
+    <button class="button secondary small" type="submit">Find my payment</button></form>
+  </details>`;
 }
 
 function mayaReceipt(session) {
   const details = session.upstream_status;
-  const live = session.status === 'PENDING_DEPOSIT' && new Date(session.deadline).getTime() > Date.now() + 60000;
+  const pending = session.status === 'PENDING_DEPOSIT';
+  const live = pending && new Date(session.deadline).getTime() > Date.now() + 60000;
   const amount = session.status === 'REFUNDED' ? details.settled_amount : session.amount_out_formatted;
-  const claiming = session.purpose === 'escrow' && BigInt(S.link.merchant_claim) > 0n;
-  const action = claiming ? 'Claim USDC to merchant wallet' : session.purpose === 'escrow' ? 'Swap to shielded ZEC' : 'Pay from connected wallet';
+  const claiming = session.purpose === 'escrow' && Number(S.link.merchant_claim) > 0;
+  const action = claiming ? 'Send USDC to my wallet' : session.purpose === 'escrow' ? 'Send my Zcash payout' : 'Pay from wallet';
   return `<div class="invoice-meta">
-    <div class="row between"><h3>${session.status === 'SUCCESS' ? 'Shielded settlement reported' : 'MAYAChain swap'}</h3>${tag(session.status)}</div>
-    <div class="receipt-row"><span>USDC input</span><span>${escape(session.amount_in_formatted)} USDC</span></div>
-    <div class="receipt-row"><span>${session.status === 'REFUNDED' ? 'Returned' : session.status === 'SUCCESS' ? 'Settled output' : 'Quoted output'}</span><span>${escape(amount)} ${session.status === 'REFUNDED' ? 'USDC' : 'ZEC'}</span></div>
-    ${session.status === 'PENDING_DEPOSIT' ? `<div class="receipt-row"><span>Minimum payout</span><span>${escape(details.minimum_output)} ZEC</span></div>
-    <div class="receipt-row"><span>Liquidity fee</span><span>${escape(details.liquidity_fee)} ZEC</span></div>
-    <div class="receipt-row"><span>Zcash outbound fee</span><span>${escape(details.outbound_fee)} ZEC</span></div>
-    <div class="receipt-row"><span>Quote expires</span><span>${escape(new Date(session.deadline).toLocaleString())}</span></div>
-    <p class="hint">Application fee 0%. Your wallet shows Ethereum gas for approval and payment.</p>
-    ${live ? `<button class="button primary" data-send-maya>${action}</button>` : ''}` : ''}
-    ${['PENDING_DEPOSIT','KNOWN_DEPOSIT_TX'].includes(session.status) ? '<form id="tx-form"><div class="field"><label for="tx-hash">Resume with an Ethereum transaction hash</label><input id="tx-hash" name="tx_hash" class="mono" required placeholder="0x…"></div><button class="button secondary small">Track transaction</button></form>' : ''}
-    ${details.destination_tx ? `<div class="receipt-row"><span>Outbound transaction</span><button class="link-button" data-copy="${escape(details.destination_tx)}">${escape(short(details.destination_tx))}</button></div>` : ''}
+    <div>${tag(paymentLabels[session.status] ?? 'Checking payment', session.status)}</div>
+    <div class="receipt-row"><span>Payment amount</span><span>${escape(session.amount_in_formatted)} USDC</span></div>
+    ${session.status === 'FAILED' ? '' : `<div class="receipt-row"><span>${session.status === 'REFUNDED' ? 'Money returned' : session.status === 'SUCCESS' ? 'Seller received' : 'Seller gets about'}</span><span>${escape(amount)} ${session.status === 'REFUNDED' ? 'USDC' : 'ZEC'}</span></div>`}
+    ${pending ? `
+      <div class="receipt-row"><span>Minimum payout</span><span>${escape(details.minimum_output)} ZEC</span></div>
+      <div class="receipt-row"><span>Conversion fee</span><span>${escape(details.liquidity_fee)} ZEC</span></div>
+      <div class="receipt-row"><span>Zcash transfer fee</span><span>${escape(details.outbound_fee)} ZEC</span></div>
+      <div class="receipt-row"><span>Pay by</span><span>${escape(new Date(session.deadline).toLocaleString())}</span></div>` : ''}
+    ${live ? `<div class="actions"><button class="button primary" data-send-maya>${action}</button></div><p class="hint">Your wallet shows the network fees before you pay.</p>` : ''}
+    ${pending || session.status === 'KNOWN_DEPOSIT_TX' ? paymentReferenceForm() : ''}
+    ${details.destination_tx ? `<div class="receipt-row"><span>Payout reference</span><button class="link-button" data-copy="${escape(details.destination_tx)}" aria-label="Copy payout reference">${escape(short(details.destination_tx))}</button></div>` : ''}
   </div>`;
+}
+
+function shortfallMessage(session) {
+  const required = session.upstream_status?.quoteResponse?.quote?.minAmountIn;
+  const paid = session.upstream_status?.swapDetails?.depositedAmount;
+  if (!/^\d+$/.test(required) || !/^\d+$/.test(paid) || BigInt(required) <= BigInt(paid)) return '';
+  const places = session.purpose === 'escrow' ? 6 : S.tokens.find(token => token.assetId === session.origin_asset)?.decimals;
+  if (!Number.isInteger(places)) return 'Your payment was short. Send the rest to the same address before the deadline.';
+  const digits = (BigInt(required) - BigInt(paid)).toString().padStart(places + 1, '0');
+  const amount = places > 0 ? `${digits.slice(0, -places)}.${digits.slice(-places)}`.replace(/\.?0+$/, '') : digits;
+  return `Send ${amount} more ${session.origin_symbol} to the same address before the deadline.`;
 }
 
 function swapReceipt(session) {
   const success = session.status === 'SUCCESS';
   const terminal = terminalSwapStates.includes(session.status);
-  const required = session.upstream_status?.quoteResponse?.quote?.minAmountIn;
-  const deposited = session.upstream_status?.swapDetails?.depositedAmount;
-  const shortfall = /^\d+$/.test(required) && /^\d+$/.test(deposited) && BigInt(required) > BigInt(deposited) ? BigInt(required) - BigInt(deposited) : null;
-  return `<div class="invoice-meta"><div class="row between"><h3>${success ? 'Settlement confirmed' : 'Swap ' + session.status.toLowerCase().replaceAll('_',' ')}</h3>${tag(session.status)}</div><div class="receipt-row"><span class="muted">Deposit amount</span><span>${escape(session.amount_in_formatted)} ${escape(session.origin_symbol)}</span></div><div class="receipt-row"><span class="muted">${success ? 'Settled output' : 'Quoted output'}</span><span>${escape(session.amount_out_formatted)} ${session.destination_asset.includes('wnear') ? 'wNEAR' : 'USDC'}</span></div>${!terminal ? `<div class="receipt-row"><span class="muted">Quote expires</span><span>${escape(new Date(session.deadline).toLocaleString())}</span></div><div class="deposit-qr"><img src="/api/status/${encodeURIComponent(session.deposit_address)}/qr.svg" alt="Deposit address QR code" width="180" height="180"></div><div class="copybox">${escape(session.deposit_address)}</div><button class="link-button" data-copy="${escape(session.deposit_address)}">Copy deposit address</button>${shortfall ? `<div class="notice error">Deposit shortfall: ${escape(shortfall.toString())} base units. Send the remaining amount to the same address before expiry.</div>` : ''}${session.purpose === 'instant' && session.status === 'PENDING_DEPOSIT' && new Date(session.deadline) > new Date() && session.origin_blockchain === 'eth' ? '<div class="actions"><button class="button primary" data-send-instant>Send from connected wallet</button></div>' : ''}<form id="tx-form"><div class="field"><label for="tx-hash">Already sent? Submit transaction hash</label><input id="tx-hash" name="tx_hash" class="mono" required placeholder="0x…"></div><button class="button secondary small">Submit transaction</button></form>` : `<p class="muted">${success ? 'The provider confirmed payment to the NEAR testnet destination.' : 'This quote is finished. Check your refund wallet for returned funds.'}</p>`}</div>`;
+  const deadline = new Date(session.deadline);
+  const beforeDeadline = deadline > new Date();
+  const shortfall = beforeDeadline ? shortfallMessage(session) : '';
+  const awaitingPayment = session.purpose === 'instant' && session.status === 'PENDING_DEPOSIT';
+  const canPay = awaitingPayment && beforeDeadline && session.origin_blockchain === 'eth';
+  const showPaymentAddress = beforeDeadline && (awaitingPayment || session.status === 'INCOMPLETE_DEPOSIT');
+  const refundNote = session.status === 'REFUNDED' ? 'Check the wallet you chose for refunds.' : 'Check your wallet for a payment or refund before trying again.';
+  return `<div class="invoice-meta">
+    <div>${tag(paymentLabels[session.status] ?? 'Checking payment', session.status)}</div>
+    <div class="receipt-row"><span>Payment amount</span><span>${escape(session.amount_in_formatted)} ${escape(session.origin_symbol)}</span></div>
+    ${!terminal || success ? `<div class="receipt-row"><span>${success ? 'Seller received' : 'Seller gets about'}</span><span>${escape(session.amount_out_formatted)} ${assetSymbol(session.destination_asset)}</span></div>` : ''}
+    ${terminal ? (success ? '' : `<p class="hint">${refundNote}</p>`) : `
+      <div class="receipt-row"><span>Pay by</span><span>${escape(deadline.toLocaleString())}</span></div>
+      ${shortfall ? `<div class="notice error">${escape(shortfall)}</div>` : ''}
+      ${canPay ? '<div class="actions"><button class="button primary" data-send-instant>Pay from wallet</button></div>' : ''}
+      ${showPaymentAddress ? `<details class="optional payment-reference" id="other-wallet-payment" ${canPay ? '' : 'open'}><summary>Pay from another wallet</summary>
+        <div class="deposit-qr"><img src="/api/status/${encodeURIComponent(session.deposit_address)}/qr.svg" alt="Scan this code to get the payment address" width="174" height="174"></div>
+        <div class="copybox">${escape(session.deposit_address)}</div>
+        <button class="link-button" data-copy="${escape(session.deposit_address)}">Copy payment address</button>
+      </details>` : ''}
+      ${paymentReferenceForm()}`}
+  </div>`;
 }
+
 
 async function renderCheckout() {
   const link = S.link;
   const layout = document.createElement('div');
   layout.className = 'checkout-layout';
+  if (S.checkout) layout.dataset.payment = S.checkout.deposit_address;
   layout.innerHTML = invoiceSummary(link);
   const renderPanel = link.mode === 'escrow' ? escrowPanel : instantPanel;
   let panel;
   try {
     panel = renderPanel(link);
   } catch (error) {
-    panel = `<section class="panel"><h2>Unable to load checkout</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Retry</button></section>`;
+    console.error(error);
+    panel = '<section class="panel"><h2>We couldn’t load the payment details</h2><div class="actions"><button class="button secondary" data-refresh>Try again</button></div></section>';
   }
   layout.insertAdjacentHTML('beforeend', panel);
-  app.innerHTML = '<a class="checkout-back" href="/" data-nav>← Merchant dashboard</a>';
+  const previous = app.querySelector('.checkout-layout');
+  if (S.checkout && previous?.dataset.payment === layout.dataset.payment) {
+    for (const details of layout.querySelectorAll('.payment-reference')) {
+      const oldDetails = previous.querySelector('#' + details.id);
+      if (oldDetails) details.open = oldDetails.open;
+    }
+  }
+  app.innerHTML = `<div class="checkout-top"><a class="checkout-back" href="/" data-nav><span aria-hidden="true">←</span> Back to dashboard</a>
+    ${S.config.shielded_payouts ? '' : '<span class="mode-label">Test payments only</span>'}</div>`;
   app.append(layout);
   if (S.address && [link.merchant,link.buyer,link.arbiter].includes(S.address) && link.mode === 'escrow') {
     const target = document.getElementById('evidence-list');
     const data = await api(`/api/links/${link.id}/evidence`).catch(()=>({evidence:[]}));
-    if (target) target.innerHTML = data.evidence.map(entry=>`<article class="evidence-entry"><div class="row between"><span class="tag">${escape(entry.kind)}</span><span class="hint mono">${escape(short(entry.author))}</span></div><p>${escape(entry.content)}</p><div class="hint mono">Proof ${escape(short(entry.digest))}</div></article>`).join('');
+    if (target) target.innerHTML = data.evidence.map(entry => `<article class="evidence-entry">
+      <div class="row between"><span class="tag">${entry.kind === 'delivery' ? 'Delivery notes' : 'Dispute details'}</span><span class="hint mono">${escape(short(entry.author))}</span></div>
+      <p>${escape(entry.content)}</p>
+    </article>`).join('');
   }
 }
 
 function showRouteError(error) {
-  app.innerHTML = `<div class="loading"><h2>Unable to load this page</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Retry</button></div>`;
+  app.innerHTML = `<div class="loading"><h2>We couldn’t open this page</h2><p>${escape(error.message)}</p><button class="button secondary" data-refresh>Try again</button></div>`;
 }
 
 function writeCheckoutStorage(key, value) {
@@ -369,30 +680,37 @@ async function saveCheckout(session) {
 async function runAction(action) {
   requireWallet(); const link = S.link;
   const explanation = {
-    create:`Publish the agreed terms on ${S.config.chain_name}.`,
-    fund:`Approve exactly ${link.amount_usd} USDC, then lock it in the escrow vault. Neither party can withdraw it during fulfillment.`,
-    approve:'Release the merchant claim. This approval cannot be undone.',
-    release:'Inspection has expired without a dispute. Execute the release so the merchant can settle.',
-    refund:'Return the entire escrow amount to the original buyer wallet. The merchant missed the delivery deadline.',
-    cancel:'Cancel this order. Any locked USDC is returned to the original buyer wallet.',
-    dispute:'Freeze inspection release and open a dispute. Two distinct parties must approve a resolution.',
-    deliver:'Submit delivery evidence. Its hash will be committed on-chain and the inspection window will begin.',
-    vote:'Choose the portion returned to the buyer. A second matching vote from another party is required. Buyer and merchant can agree mutually; either can also agree with the arbiter.',
-    settle:'Request a fresh swap quote and transfer your released USDC directly from the vault to its deposit address. Swap failure returns funds to your Ethereum wallet.',
-    claim:'Transfer the released USDC to your own Ethereum wallet. Once confirmed, request a shielded ZEC quote.'
+    create: 'Confirm to make this invoice ready for the buyer to pay.',
+    fund: 'Your payment is held while the seller does the work. Your wallet may ask you to approve the amount first, then confirm the payment.',
+    approve: 'Accept the work and let the seller collect the held payment.',
+    release: 'The time to check the work has ended. Confirm so the seller can collect.',
+    refund: 'The delivery deadline passed. Send the full payment back to the buyer’s wallet.',
+    cancel: 'Close this order. Any money already paid goes back to the buyer’s wallet.',
+    dispute: 'Hold the payment while you discuss the issue. Two people must agree on how to divide the money.',
+    deliver: 'Share what you delivered. The buyer’s time to check the work starts after you confirm.',
+    vote: 'Enter the percentage to return to the buyer. The buyer and seller can agree directly, or either can agree with the reviewer. The money moves once two people choose the same percentage.',
+    settle: 'See how much you’ll receive at the address on this invoice.',
+    claim: 'Send the money to your Ethereum wallet. From there you can send it to your Zcash address.'
   };
-  const extra = action === 'deliver' ? '<div class="field"><label for="proof">Delivery proof</label><textarea id="proof" name="proof" maxlength="4000" required placeholder="Tracking ID, deliverable URL, or SHA-256 file hash"></textarea></div>' : action === 'vote' ? '<div class="field"><label for="buyer-percent">Buyer refund (%)</label><input id="buyer-percent" name="buyer_percent" type="number" min="0" max="100" step="0.01" value="100" required></div>' : '';
-  const confirmed = await ask(actionNames[action], `<p>${escape(explanation[action])}</p>${extra}<p>Amount: <strong>${escape(action === 'claim' ? Number(link.merchant_claim) / 1e6 : link.amount_usd)} USDC</strong>. Your wallet shows the gas cost in ETH.</p>`);
+  const extra = action === 'deliver' ? '<div class="field"><label for="proof">Delivery details</label><textarea id="proof" name="proof" minlength="3" maxlength="4000" required placeholder="Tracking number, a link to the work, or a short note"></textarea></div>'
+    : action === 'vote' ? '<div class="field"><label for="buyer-percent">Return to the buyer (%)</label><input id="buyer-percent" name="buyer_percent" type="number" min="0" max="100" step="0.01" placeholder="40" required></div>' : '';
+  const amount = ['settle', 'claim'].includes(action) ? usdc(link.merchant_claim) : `${link.amount_usd} USDC`;
+  const confirmed = await ask(actionNames[action], `<p>${escape(explanation[action])}</p>${extra}<p><strong>${escape(amount)}</strong> · Your wallet shows the network fee before you confirm.</p>`,
+    action === 'settle' ? 'See payout amount' : 'Continue in wallet');
   if (!confirmed) return;
   const body = {action, proof:confirmed.proof || '', buyer_bps:Math.round(Number(confirmed.buyer_percent || '0') * 100)};
   let quote;
   if (action === 'settle') {
     await loadTokens();
     const token = S.tokens.find(t=>t.blockchain === 'eth' && t.contractAddress?.toLowerCase() === S.config.token_address.toLowerCase());
-    if (!token) throw new Error('The escrow token is not present in the provider token list.');
+    if (!token) throw new Error('This payout option is temporarily unavailable. Try again shortly.');
     quote = (await api(`/api/links/${link.id}/quote`,'POST',{origin_asset:token.assetId,refund_address:S.address})).session;
     body.deposit_address = quote.deposit_address;
-    const accepted = await ask('Review settlement quote', `<div class="receipt-row"><span>Input</span><span>${escape(quote.amount_in_formatted)} USDC</span></div><div class="receipt-row"><span>Quoted payout</span><span>${escape(quote.amount_out_formatted)} test USDC</span></div><p>Provider fees and spread are included in the output. The destination is ${escape(link.payout_address)}. Network gas is shown by your wallet.</p>`);
+    const accepted = await ask('Check your payout', `
+      <div class="receipt-row"><span>You send</span><span>${escape(quote.amount_in_formatted)} USDC</span></div>
+      <div class="receipt-row"><span>You receive about</span><span>${escape(quote.amount_out_formatted)} test ${assetSymbol(quote.destination_asset)}</span></div>
+      <div class="receipt-row"><span>Receiving address</span><span>${escape(link.payout_address)}</span></div>
+      <p>The amount you receive includes conversion fees. If the payout fails, your money goes back to your Ethereum wallet.</p>`);
     if (!accepted) return;
   }
   let prepared = await api(`/api/links/${link.id}/transaction`, 'POST', body);
@@ -409,22 +727,36 @@ async function runAction(action) {
     await api(`/api/status/${encodeURIComponent(quote.deposit_address)}/submit`,'POST',{tx_hash:hash}).catch(()=>{});
     await saveCheckout(quote);
   }
-  await renderCheckout(); toast(`Transaction confirmed on ${S.config.chain_name}.`);
+  await renderCheckout(); toast('Confirmed. Your order is up to date.');
 }
 
 document.addEventListener('click', async event => {
   const button = event.target.closest('button,a'); if (!button) return;
   if (S.config && button.matches('[data-nav]')) {
-    event.preventDefault(); history.pushState({},'',button.getAttribute('href')); await loadRoute(); return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const target = new URL(button.href);
+    const section = target.pathname === location.pathname && document.getElementById(target.hash.slice(1));
+    history.pushState({}, '', target.pathname + target.hash);
+    if (section) section.scrollIntoView();
+    else await loadRoute();
+    return;
   }
   if (button.dataset.mode) {
     S.mode = button.dataset.mode;
-    document.querySelectorAll('[data-mode]').forEach(item=>item.classList.toggle('active',item.dataset.mode === S.mode));
+    document.querySelectorAll('[data-mode]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.mode === S.mode)));
     document.getElementById('escrow-fields').hidden = S.mode !== 'escrow';
-    document.querySelector('#create-form button[type="submit"]').textContent = S.address ? S.mode === 'escrow' ? 'Create escrow draft ↗' : 'Create payment link ↗' : 'Connect wallet to create a link'; return;
+    document.querySelector('#create-form button[type="submit"]').textContent = createButtonText();
+    return;
   }
   if (button.dataset.copy) {
-    await navigator.clipboard.writeText(button.dataset.copy).then(()=>toast('Copied to clipboard.')).catch(()=>toast('Clipboard unavailable. Select and copy the address manually.',true)); return;
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+      toast('Copied.');
+    } catch {
+      toast('Couldn’t copy. Select the text and copy it directly.', true);
+    }
+    return;
   }
   if (S.busy || signingOut || (!S.config && !button.hasAttribute('data-refresh'))) return;
   S.busy = true; button.disabled = true;
@@ -436,7 +768,9 @@ document.addEventListener('click', async event => {
     } else if (button.hasAttribute('data-sync')) {S.link = (await api(`/api/links/${S.link.id}/sync`,'POST')).link; await renderCheckout();}
     else if (button.dataset.action) await runAction(button.dataset.action);
     else if (button.hasAttribute('data-arbiter')) {
-      const value = await ask('Set arbiter wallet','<p>The arbiter must be different from the merchant and the eventual buyer.</p><div class="field"><label for="arbiter-address">Ethereum arbiter address</label><input id="arbiter-address" name="address" required placeholder="0x…"></div>','Save arbiter');
+      const value = await ask('Choose a dispute reviewer',
+        '<p>The buyer, seller, and reviewer each use their own wallet.</p><div class="field"><label for="arbiter-address">Reviewer’s Ethereum wallet address</label><input id="arbiter-address" name="address" required placeholder="0x…"></div>',
+        'Save reviewer');
       if (value) {S.link = (await api(`/api/links/${S.link.id}/arbiter`,'PATCH',value)).link; await renderCheckout();}
     } else if (button.hasAttribute('data-new-quote')) {
       writeCheckoutStorage(`zpay:${S.address}:${S.link.id}`, null); S.checkout = null; await renderCheckout();
@@ -463,20 +797,24 @@ document.addEventListener('click', async event => {
         await saveCheckout(tracked.session);
         return;
       }
-      const accepted = await ask('Confirm MAYAChain swap', `<p>Swap ${escape(session.amount_in_formatted)} mainnet USDC with a minimum payout of ${escape(session.upstream_status.minimum_output)} ZEC. Your wallet shows each gas cost. MAYAChain returns failed swaps to your sending wallet.</p>`);
+      const accepted = await ask('Confirm payment', `
+        <div class="receipt-row"><span>You send</span><span>${escape(session.amount_in_formatted)} USDC</span></div>
+        <div class="receipt-row"><span>Minimum Zcash payout</span><span>${escape(session.upstream_status.minimum_output)} ZEC</span></div>
+        <p>Your wallet shows the fee before you confirm. If the payment fails, the money goes back to the wallet it came from.</p>`);
       if (!accepted) return;
       let prepared = await api(path + '/transaction', 'POST');
       if (prepared.approval) {
         await waitReceipt(await sendTransaction(prepared.approval));
         prepared = await api(path + '/transaction', 'POST');
-        if (prepared.approval) throw new Error('The USDC approval has not been recognized yet. Try again shortly.');
+        if (prepared.approval) throw new Error('Your approval is still being checked. Try again shortly.');
       }
       const hash = await sendTransaction(prepared.transaction);
       writeCheckoutStorage(pendingKey, hash);
       const tracked = await api(path + '/submit', 'POST', {tx_hash:hash});
       await saveCheckout(tracked.session);
     } else if (button.hasAttribute('data-send-instant')) {
-      const confirmation = await ask('Confirm instant payment',`<p>Send ${escape(S.checkout.amount_in_formatted)} ${escape(S.checkout.origin_symbol)} to this payment’s deposit address. Network gas is shown by your wallet. This instant payment has no delivery escrow.</p>`);
+      const confirmation = await ask('Confirm instant payment',
+        `<p>Pay <strong>${escape(S.checkout.amount_in_formatted)} ${escape(S.checkout.origin_symbol)}</strong>. The seller is paid as soon as this goes through. Your wallet will show the network fee.</p>`);
       if (confirmation) {
         const prepared = await api(`/api/status/${encodeURIComponent(S.checkout.deposit_address)}/transaction`,'POST');
         const hash = await sendTransaction(prepared.transaction); await waitReceipt(hash);
@@ -484,19 +822,23 @@ document.addEventListener('click', async event => {
       }
     } else if (button.hasAttribute('data-deploy')) {
       requireWallet();
-      const confirmed = await ask('Deploy escrow',`<p>Deploy the compiled ZPay escrow vault on ${escape(S.config.chain_name)}. Your wallet will show the deployment gas cost.</p>`);
+      const confirmed = await ask('Set up buyer protection',
+        `<p>Set up this ZPay site to hold payments on ${escape(S.config.chain_name)}. Your wallet will show the fee before you confirm.</p>`);
       if (confirmed) {
         const prepared = await api('/api/escrow/deployment','POST');
         const receipt = await waitReceipt(await sendTransaction(prepared.transaction));
         const target = document.getElementById('deployment-result');
-        if (target) { const code = document.createElement('code'); code.textContent = `ESCROW_CONTRACT_ADDRESS=${receipt.contract_address}`; target.replaceChildren(code); }
-        toast(`Escrow deployed: ${receipt.contract_address}. Set this address in backend configuration and restart.`);
+        if (target) {
+          const address = escape(receipt.contract_address);
+          target.innerHTML = `<p>Send this address to whoever manages this ZPay site so they can finish setup.</p><div class="copybox">${address}</div><button class="link-button" data-copy="${address}">Copy setup address</button>`;
+        }
+        toast('Setup confirmed in your wallet.');
       }
     } else if (button.hasAttribute('data-webhook-secret')) {
       const data = await api('/api/account/webhook-secret');
-      await ask('Webhook signing secret',`<p>Use this server-side secret to verify X-ZPay-Signature. Keep it private.</p><div class="copybox">${escape(data.secret)}</div>`,'Close');
+      await ask('Store verification key',`<p>Your store uses this key to verify payment updates from ZPay. Keep it private.</p><div class="copybox">${escape(data.secret)}</div>`,'Close');
     }
-  } catch (error) {toast(error.message || 'Wallet request cancelled.',true);}
+  } catch (error) {toast(error.message || 'Something went wrong. Try again shortly.',true);}
   finally {S.busy = false; button.disabled = false;}
 });
 
@@ -506,19 +848,34 @@ document.addEventListener('submit', async event => {
   event.preventDefault(); if (S.busy) return;
   S.busy = true; const submit = form.querySelector('button[type="submit"],button'); submit.disabled = true;
   try {
-    if (!S.address) {S.busy = false; await connect(); return;}
     const data = Object.fromEntries(new FormData(form));
+    if (!S.address) {
+      await connect();
+      const newForm = document.getElementById(form.id);
+      if (newForm) {
+        for (const [key, value] of Object.entries(data)) {
+          if (key === 'refund_address' && !value) continue;
+          newForm.elements[key].value = value;
+        }
+      }
+      return;
+    }
     if (form.id === 'create-form') {
-      const payload = {title:data.title, amount_usd:data.amount_usd, payout_address:data.payout_address.trim(), mode:S.mode, arbiter:data.arbiter.trim() || null, webhook_url:data.webhook_url.trim() || null, delivery_seconds:Number(data.delivery_days) * 86400, inspection_seconds:Number(data.inspection_hours) * 3600};
+      const payload = {title:data.title, amount_usd:data.amount_usd, payout_address:data.payout_address.trim(), mode:S.mode, arbiter:data.arbiter.trim() || null, webhook_url:data.webhook_url.trim() || null};
+      if (S.mode === 'escrow') {
+        payload.delivery_seconds = Number(data.delivery_days) * 86400;
+        payload.inspection_seconds = Number(data.inspection_hours) * 3600;
+      }
       const created = await api('/api/links','POST',payload);
-      toast('Invoice created. Copy its link or open the checkout.');
       await loadRoute();
-      const confirmation = await ask('Payment link created',`<div class="copybox">${escape(location.origin + created.pay_url)}</div><p>${S.mode === 'escrow' ? 'Create the on-chain order when your arbiter account is ready.' : 'Your instant checkout is ready for a quote.'}</p>`,'Open checkout');
+      const confirmation = await ask(S.mode === 'escrow' ? 'Draft saved' : 'Payment link created',
+        `<p>${S.mode === 'escrow' ? 'Open the invoice to get it ready for the buyer to pay.' : 'Share this link with your buyer.'}</p><div class="copybox">${escape(location.origin + created.pay_url)}</div>`,
+        'Open invoice');
       if (confirmation) {history.pushState({},'',created.pay_url); await loadRoute();}
     } else if (form.id === 'quote-form') {
       const quoted = await api(`/api/links/${S.link.id}/quote`,'POST',data); await saveCheckout(quoted.session);
     } else if (form.id === 'evidence-form') {
-      await api(`/api/links/${S.link.id}/evidence`,'POST',{kind:'dispute',content:data.content}); await renderCheckout(); toast('Evidence submitted.');
+      await api(`/api/links/${S.link.id}/evidence`,'POST',{kind:'dispute',content:data.content}); await renderCheckout(); toast('Details shared.');
     } else if (form.id === 'tx-form') {
       const checkoutId = S.checkout.deposit_address;
       const updated = await api(`/api/status/${encodeURIComponent(checkoutId)}/submit`,'POST',data);
@@ -536,9 +893,9 @@ window.addEventListener('popstate',()=>{if (S.config) loadRoute();});
 async function init() {
   const [config, auth] = await Promise.all([api('/api/config'), api('/api/auth/me')]);
   S.config = config; S.address = auth.address;
-  document.getElementById('network-name').textContent = config.chain_name;
-  document.getElementById('payout-asset').textContent = config.payout_asset;
-  document.getElementById('network-mode').textContent = config.mode.toUpperCase();
+  const testFunds = document.getElementById('test-funds');
+  testFunds.hidden = !config.faucet_url;
+  if (config.faucet_url) testFunds.href = config.faucet_url;
   updateWallet();
   const provider = walletProvider();
   const address = S.address;
