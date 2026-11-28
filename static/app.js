@@ -251,7 +251,7 @@ const notificationLabels = {
 };
 const modeLabel = mode => mode === 'escrow' ? 'Buyer protection' : 'Instant payment';
 const usdc = amount => (Number(amount || 0) / 1e6).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 6}) + ' USDC';
-const invoiceAmount = link => S.config.shielded_payouts ? `${money(link.amount_usd)} USDC` : `$${money(link.amount_usd)}`;
+const invoiceAmount = amount => S.config.shielded_payouts ? `${money(amount)} USDC` : `$${money(amount)}`;
 
 function orderStatus(link) {
   if (link.state === 'CREATED') return link.onchain ? 'Ready for payment' : 'Draft';
@@ -266,60 +266,164 @@ function createButtonText() {
 
 function creationForm() {
   const shielded = S.config.shielded_payouts;
-  return `<section class="panel" id="create-link" aria-labelledby="create-title">
-    <div class="panel-heading">
-      <h2 id="create-title">Create a payment link</h2>
-      ${!S.address ? '<p class="hint">Your wallet lets you sign in. Payments go to the address you enter below.</p>' : ''}
-    </div>
-    <div class="segmented" role="group" aria-label="Payment type">
-      <button type="button" data-mode="escrow" aria-pressed="${S.mode === 'escrow'}">Buyer protection</button>
-      <button type="button" data-mode="instant" aria-pressed="${S.mode === 'instant'}">Instant payment</button>
-    </div>
-    <form id="create-form">
-      <div class="fields amount-fields">
-        <div class="field"><label for="title">What’s it for?</label><input id="title" name="title" required minlength="2" maxlength="160" placeholder="Website design"></div>
-        <div class="field"><label for="amount">Amount (${shielded ? 'USDC' : 'USD'})</label><input id="amount" name="amount_usd" type="number" min="0.01" max="1000000" step="0.01" value="1.00" required></div>
-      </div>
-      <div class="field">
-        <label for="payout">${shielded ? 'Zcash receiving address' : 'NEAR testnet wallet address'}</label>
-        <input id="payout" name="payout_address" class="mono" placeholder="${shielded ? 'u1… or zs1…' : 'your-name.testnet'}" required maxlength="256" spellcheck="false" aria-describedby="receiving-help">
-        <p class="hint" id="receiving-help">${shielded ? 'Use a private receiving address from your Zcash wallet.' : 'This is where your test payment will arrive.'}</p>
-      </div>
-      <div id="escrow-fields" ${S.mode !== 'escrow' ? 'hidden' : ''}>
-        <div class="fields">
-          <div class="field"><label for="delivery-days">Days to deliver</label><input id="delivery-days" name="delivery_days" type="number" value="7" min="1" max="90" required></div>
-          <div class="field"><label for="inspection-hours">Hours to check the work</label><input id="inspection-hours" name="inspection_hours" type="number" value="48" min="1" max="720" required></div>
-        </div>
-        <div class="field">
-          <label for="arbiter">Dispute reviewer <span class="muted">· can be added later</span></label>
-          <input id="arbiter" name="arbiter" class="mono" placeholder="Reviewer’s wallet address" spellcheck="false" aria-describedby="reviewer-help">
-          <p class="hint" id="reviewer-help">Choose someone both sides trust to help if there’s a disagreement.</p>
+  const {deliveryDays, reviewHours} = protectionTimes();
+  return `<section class="editor-section" id="create-link" aria-labelledby="create-title">
+    <form class="invoice-editor" id="create-form">
+      <div class="editor-intro">
+        <span class="contours" aria-hidden="true"></span>
+        <h2 class="display-heading" id="create-title">Create a<br>payment link</h2>
+        <div class="editor-amount">
+          <label for="amount">Amount in ${shielded ? 'USDC' : 'USD'}</label>
+          <div class="amount-control">
+            ${shielded ? '' : '<span aria-hidden="true">$</span>'}
+            <input id="amount" name="amount_usd" type="number" inputmode="decimal" min="0.01" max="1000000" step="0.01" value="1.00" required>
+          </div>
         </div>
       </div>
-      <details class="optional"><summary>Automatic updates for your store</summary>
-        <div class="field"><label for="webhook">Where should ZPay send payment updates?</label><input id="webhook" name="webhook_url" type="url" maxlength="512" placeholder="https://your-store.com/payment-updates"></div>
-      </details>
-      <div id="form-error" class="error-text" role="alert"></div>
-      <button class="button primary full" type="submit" ${S.address ? '' : 'formnovalidate'}>${createButtonText()}</button>
+      <div class="editor-details">
+        <div class="payment-type" role="group" aria-label="Payment type">
+          <button type="button" data-mode="escrow" aria-pressed="${S.mode === 'escrow'}">Buyer protection</button>
+          <button type="button" data-mode="instant" aria-pressed="${S.mode === 'instant'}">Instant payment</button>
+        </div>
+        <div class="editor-fields">
+          <div class="form-line">
+            <label for="title">What’s it for?</label>
+            <input id="title" name="title" required minlength="2" maxlength="160" placeholder="Website design">
+          </div>
+          <div class="form-line">
+            <label for="payout">${shielded ? 'Zcash receiving address' : 'NEAR testnet wallet'}<span>Where you’ll get paid</span></label>
+            <input id="payout" name="payout_address" placeholder="${shielded ? 'u1… or zs1…' : 'your-name.testnet'}" required maxlength="256" spellcheck="false">
+          </div>
+          <div id="escrow-fields" ${S.mode !== 'escrow' ? 'hidden' : ''}>
+            <div class="editor-times">
+              <div class="editor-time">
+                <label for="delivery-days">Days to deliver</label>
+                <input id="delivery-days" name="delivery_days" type="number" inputmode="numeric" value="${deliveryDays}" min="1" max="90" required>
+              </div>
+              <div class="editor-time">
+                <label for="inspection-hours">Hours to check the work</label>
+                <input id="inspection-hours" name="inspection_hours" type="number" inputmode="numeric" value="${reviewHours}" min="1" max="720" required>
+              </div>
+            </div>
+            <div class="form-line">
+              <label for="arbiter">Dispute reviewer<span>You can add one later</span></label>
+              <input id="arbiter" name="arbiter" placeholder="Reviewer’s wallet address" spellcheck="false">
+            </div>
+          </div>
+          <details class="optional editor-options">
+            <summary>Automatic updates for your store</summary>
+            <div class="form-line"><label for="webhook">Send updates to</label><input id="webhook" name="webhook_url" type="url" maxlength="512" placeholder="https://your-store.com/payment-updates"></div>
+          </details>
+        </div>
+        <div class="editor-submit">
+          <div id="form-error" class="error-text" role="alert"></div>
+          <button class="button primary" type="submit" ${S.address ? '' : 'formnovalidate'}><span class="create-button-label">${createButtonText()}</span><span aria-hidden="true">↗</span></button>
+        </div>
+      </div>
     </form>
   </section>`;
 }
 
-function orderCard(link) {
-  return `<article class="order-card">
-    <div class="row between"><span class="order-kind">${modeLabel(link.mode)}</span>${link.mode === 'escrow' ? tag(orderStatus(link), link.state) : ''}</div>
-    <h3 class="card-title">${escape(link.title)}</h3>
-    <div class="card-amount">${invoiceAmount(link)}</div>
-    <div class="card-bottom">
-      <a class="text-link" href="/pay/${encodeURIComponent(link.id)}" data-nav>Open invoice <span aria-hidden="true">↗</span></a>
-      <button class="link-button" data-copy="${escape(location.origin + '/pay/' + link.id)}">Copy link</button>
+function protectionTimes() {
+  const defaults = S.config.defaults;
+  return {
+    deliveryDays: (defaults?.delivery_seconds ?? 604800) / 86400,
+    reviewHours: (defaults?.inspection_seconds ?? 172800) / 3600
+  };
+}
+
+function renderProtection() {
+  const {deliveryDays, reviewHours} = protectionTimes();
+  return `<section class="protection-section" id="how-it-works" aria-labelledby="protection-title">
+    <div class="protection-intro">
+      <h2 class="display-heading" id="protection-title">How buyer<br>protection works</h2>
+      <p>The buyer pays upfront. Their money is held while you do the work.</p>
     </div>
-  </article>`;
+    <div class="protection-windows">
+      <div class="protection-window">
+        <p class="window-length">${deliveryDays} <span>days</span></p>
+        <h3>To deliver</h3>
+        <p>If you miss the agreed deadline, the buyer can get a full refund.</p>
+      </div>
+      <div class="protection-window review-window">
+        <p class="window-length">${reviewHours} <span>hours</span></p>
+        <h3>To check the work</h3>
+        <p>You can collect after the buyer accepts or the review ends without a dispute.</p>
+      </div>
+      <p class="protection-defaults">You can change both times when you create a link.</p>
+    </div>
+  </section>`;
+}
+
+function orderRows(links) {
+  return `<ul class="order-list">${links.map(link => `
+    <li class="order-row">
+      <div class="record-amount">${invoiceAmount(link.amount_usd)}</div>
+      <div class="order-info">
+        <a class="record-link" href="/pay/${encodeURIComponent(link.id)}" data-nav>${escape(link.title)} <span aria-hidden="true">↗</span></a>
+        <span class="order-kind">${modeLabel(link.mode)}</span>
+      </div>
+      <div class="order-status">${link.mode === 'escrow' ? tag(orderStatus(link), link.state) : ''}</div>
+      <button class="link-button record-copy" data-copy="${escape(location.origin + '/pay/' + link.id)}">Copy link</button>
+    </li>`).join('')}</ul>`;
+}
+
+function renderOrders(data) {
+  return `<section class="records-section" id="orders" aria-labelledby="orders-title">
+    <header class="records-heading">
+      <h2 class="display-heading" id="orders-title">Your <span>orders</span></h2>
+      ${S.address ? `<div class="records-total"><strong>${invoiceAmount(data.stats.locked_usdc)}</strong><span>Money held</span></div>
+        <button class="link-button" data-refresh>Refresh orders <span aria-hidden="true">↻</span></button>` : ''}
+    </header>
+    <div class="records-content">
+      ${data.links.length ? orderRows(data.links) : `<p class="records-empty">${S.address ? 'Orders will appear here after you create a link.' : 'Connect your wallet to see your orders.'}</p>`}
+      ${data.participating.length ? `<h3 class="records-subheading">Orders you’re part of</h3>${orderRows(data.participating)}` : ''}
+    </div>
+  </section>`;
+}
+
+function renderPayments(data) {
+  const titles = new Map(data.links.map(link => [link.id, link.title]));
+  return `<section class="records-section" id="settlements" aria-labelledby="payments-title">
+    <header class="records-heading">
+      <h2 class="display-heading" id="payments-title">Payment <span>history</span></h2>
+      ${S.address ? `<div class="records-total"><strong>${data.stats.settled_count.toLocaleString('en-US')}</strong><span>Payments received</span></div>
+        <a href="/api/ledger.csv" class="text-link">Download history <span aria-hidden="true">↓</span></a>` : ''}
+    </header>
+    <div class="records-content">
+      ${data.ledger.length ? `<table class="records-table payment-table" role="table" aria-labelledby="payments-title">
+        <thead role="rowgroup"><tr role="row"><th scope="col">Payment</th><th scope="col">Invoice</th><th scope="col">Seller received</th><th scope="col">Status</th></tr></thead>
+        <tbody role="rowgroup">${data.ledger.map(receipt => `
+          <tr role="row">
+            <td class="record-amount" role="cell"><strong>${escape(receipt.amount_in_formatted)}</strong> <small>${escape(receipt.origin_symbol)}</small></td>
+            <td class="record-invoice" role="cell"><a class="record-link" href="/pay/${encodeURIComponent(receipt.link_id)}" data-nav>${escape(titles.get(receipt.link_id) || 'Open invoice')} <span aria-hidden="true">↗</span></a>
+              ${receipt.updated_at ? `<time datetime="${escape(receipt.updated_at)}">${escape(new Date(receipt.updated_at).toLocaleDateString())}</time>` : ''}</td>
+            <td class="record-payout" role="cell">${receipt.status === 'SUCCESS' ? `<span class="mobile-column-label">Seller received</span> ${escape(receipt.amount_out_formatted)} ${assetSymbol(receipt.destination_asset)}` : '—'}</td>
+            <td class="record-status" role="cell">${tag(paymentLabels[receipt.status] ?? 'Checking payment', receipt.status)}</td>
+          </tr>`).join('')}</tbody>
+      </table>` : '<p class="records-empty">Your payments will appear here.</p>'}
+    </div>
+  </section>`;
+}
+
+function renderStoreUpdates(webhooks) {
+  if (!webhooks.length) return '';
+  return `<section class="records-section" aria-labelledby="updates-title">
+    <header class="records-heading">
+      <h2 class="display-heading" id="updates-title">Store <span>updates</span></h2>
+      <button class="link-button" data-webhook-secret>Show verification key <span aria-hidden="true">↗</span></button>
+    </header>
+    <div class="records-content">
+      <table class="records-table updates-table" aria-labelledby="updates-title">
+        <thead><tr><th scope="col">Attempts</th><th scope="col">Update</th><th scope="col">Status</th></tr></thead>
+        <tbody>${webhooks.map(row => `<tr><td class="record-amount">${row.attempts}</td><td>${notificationLabels[row.event] ?? 'Payment update'}</td><td>${row.delivered ? 'Sent' : row.attempts >= 8 ? 'Couldn’t send' : 'Waiting to retry'}</td></tr>`).join('')}</tbody>
+      </table>
+    </div>
+  </section>`;
 }
 
 function renderDashboard() {
   const data = S.dashboard || {links: [], participating: [], ledger: [], webhooks: [], stats: {links: 0, locked_usdc: '0', settled_count: 0}};
-  const titles = new Map(data.links.map(link => [link.id, link.title]));
   app.innerHTML = `
     <section class="showcase" aria-labelledby="home-title">
       <div class="showcase-top">
@@ -337,39 +441,11 @@ function renderDashboard() {
       </div>
     </section>
     <div class="section-divider" aria-hidden="true"></div>
-    <div class="dashboard-grid">
-      ${creationForm()}
-      <section class="overview" id="how-it-works" aria-labelledby="protection-title">
-        <h2 id="protection-title">How buyer protection works</h2>
-        <ol class="protection-list">
-          <li><strong>The buyer pays upfront</strong><p>The money is held while you do the work.</p></li>
-          <li><strong>You deliver the work</strong><p>The buyer has time to check it and raise a problem.</p></li>
-          <li><strong>You collect your payment</strong><p>The money is available after approval or once the review ends without a dispute.</p></li>
-        </ol>
-        ${S.address ? `<dl class="stats">
-          <div><dt>Money held</dt><dd>$${money(data.stats.locked_usdc)}</dd></div>
-          <div><dt>Payment links</dt><dd>${data.stats.links}</dd></div>
-          <div><dt>Payments received</dt><dd>${data.stats.settled_count}</dd></div>
-        </dl>` : ''}
-      </section>
-    </div>
-    <section class="section" id="orders">
-      <div class="section-head"><h2>Your orders</h2>${S.address ? '<button class="button secondary small" data-refresh>Refresh</button>' : ''}</div>
-      ${data.links.length ? `<div class="orders-grid">${data.links.map(orderCard).join('')}</div>` : `<div class="empty">${S.address ? 'Your orders will appear after you create a link.' : 'Connect your wallet to see your orders.'}</div>`}
-    </section>
-    ${data.participating.length ? `<section class="section"><div class="section-head"><h2>Orders you’re part of</h2></div><div class="orders-grid">${data.participating.map(orderCard).join('')}</div></section>` : ''}
-    <section class="section" id="settlements">
-      <div class="section-head"><h2>Payment history</h2>${S.address ? '<a href="/api/ledger.csv" class="button secondary small">Download payments <span aria-hidden="true">↓</span></a>' : ''}</div>
-      ${data.ledger.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Payment amount</th><th>Payout amount</th><th>Status</th></tr></thead><tbody>
-        ${data.ledger.map(receipt => `<tr><td><a class="text-link" href="/pay/${encodeURIComponent(receipt.link_id)}" data-nav>${escape(titles.get(receipt.link_id) || 'Open invoice')}</a></td><td>${escape(receipt.amount_in_formatted)} ${escape(receipt.origin_symbol)}</td><td>${receipt.status === 'SUCCESS' ? `${escape(receipt.amount_out_formatted)} ${assetSymbol(receipt.destination_asset)}` : '—'}</td><td>${tag(paymentLabels[receipt.status] ?? 'Checking payment', receipt.status)}</td></tr>`).join('')}
-      </tbody></table></div>` : '<div class="empty">Your payments will appear here.</div>'}
-    </section>
-    ${data.webhooks.length ? `<section class="section">
-      <div class="section-head"><h2>Store updates</h2><button class="button secondary small" data-webhook-secret>Show verification key</button></div>
-      <div class="table-wrap"><table><thead><tr><th>Update</th><th>Status</th><th>Attempts</th></tr></thead><tbody>
-      ${data.webhooks.map(row => `<tr><td>${notificationLabels[row.event] ?? 'Payment update'}</td><td>${row.delivered ? 'Sent' : row.attempts >= 8 ? 'Couldn’t send' : 'Waiting to retry'}</td><td>${row.attempts}</td></tr>`).join('')}
-      </tbody></table></div>
-    </section>` : ''}
+    ${creationForm()}
+    ${renderProtection()}
+    ${renderOrders(data)}
+    ${renderPayments(data)}
+    ${renderStoreUpdates(data.webhooks)}
     ${!S.config.escrow_configured ? `<section class="setup"><details><summary>Set up buyer protection for this site</summary>
       <p>This step is for whoever manages this ZPay site. It only needs to be done once.</p>
       <button class="button secondary small" data-deploy>Set up buyer protection</button>
@@ -380,10 +456,12 @@ function renderDashboard() {
 function invoiceSummary(link) {
   const payout = link.payout_address ? escape(link.payout_address) : 'Private Zcash address';
   return `<aside class="invoice">
-    <span class="tag">${modeLabel(link.mode)}</span>
-    <h1>${escape(link.title)}</h1>
-    <div class="invoice-amount">${invoiceAmount(link)}</div>
-    <p class="muted">${link.mode === 'escrow' ? 'The buyer has time to check the work before the seller gets paid.' : 'The seller gets paid as soon as the payment is processed.'}</p>
+    <div class="invoice-intro">
+      <span class="contours" aria-hidden="true"></span>
+      <span class="invoice-kind">${modeLabel(link.mode)}</span>
+      <h1>${escape(link.title)}</h1>
+      <div class="invoice-amount">${invoiceAmount(link.amount_usd)}</div>
+    </div>
     <dl class="invoice-meta">
       <div><dt>Seller’s sign-in wallet</dt><dd class="mono">${escape(short(link.merchant))}</dd></div>
       <div><dt>Receiving address</dt><dd>${payout}</dd></div>
@@ -443,17 +521,21 @@ function escrowPanel(link) {
   const actions = link.actions ?? [];
   const merchant = S.address === link.merchant;
   const canEditReviewer = merchant && link.state === 'CREATED' && !link.onchain;
+  const hasClaim = Number(link.merchant_claim) > 0;
+  const hasRefund = Number(link.buyer_refund) > 0;
   const actionButtons = actions.filter(action => action !== 'evidence').map(action =>
     `<button class="button ${action === 'cancel' ? 'danger' : action === 'dispute' ? 'secondary' : 'primary'}" data-action="${action}" ${!S.config.escrow_configured || (action === 'create' && !link.arbiter) ? 'disabled' : ''}>${actionNames[action]}</button>`
   ).join('');
-  return `<section class="panel">
-    <div class="row between"><h2>Order status</h2>${tag(orderStatus(link), link.state)}</div>
+  return `<section class="panel checkout-panel">
+    <header class="checkout-status"><h2>Order status</h2>${tag(orderStatus(link), link.state)}</header>
     ${progress >= 0 ? `<ol class="timeline" aria-label="Order progress">${steps.map((step, index) => `<li class="${index <= progress ? 'done' : ''}" ${index === progress ? 'aria-current="step"' : ''}><span class="step-dot" aria-hidden="true"></span>${step}</li>`).join('')}</ol>` : ''}
     <p class="muted">${orderDescription(link)}</p>
     ${link.delivery_deadline ? `<div class="receipt-row"><span>Deliver by</span><span>${date(link.delivery_deadline)}</span></div>` : ''}
     ${link.inspection_deadline ? `<div class="receipt-row"><span>Review ends</span><span>${date(link.inspection_deadline)}</span></div>` : ''}
-    ${Number(link.merchant_claim) > 0 ? `<div class="receipt-row"><span>Seller can collect</span><span>${usdc(link.merchant_claim)}</span></div>` : ''}
-    ${Number(link.buyer_refund) > 0 ? `<div class="receipt-row"><span>Returned to buyer</span><span>${usdc(link.buyer_refund)}</span></div>` : ''}
+    ${hasClaim || hasRefund ? `<dl class="order-outcome">
+      ${hasClaim ? `<div><dt>Seller can collect</dt><dd>${usdc(link.merchant_claim)}</dd></div>` : ''}
+      ${hasRefund ? `<div><dt>Returned to buyer</dt><dd>${usdc(link.buyer_refund)}</dd></div>` : ''}
+    </dl>` : ''}
     <div class="actions">
       ${S.address ? actionButtons : '<button class="button primary" data-connect>Connect wallet to continue</button>'}
       ${canEditReviewer ? `<button class="button secondary" data-arbiter>${link.arbiter ? 'Change reviewer' : 'Add reviewer'}</button>` : ''}
@@ -471,21 +553,21 @@ function escrowPanel(link) {
 }
 
 function instantPanel() {
-  if (S.config.shielded_payouts) return `<section class="panel"><h2>Pay this invoice</h2>
+  if (S.config.shielded_payouts) return `<section class="panel checkout-panel"><h2 class="display-heading">Pay this invoice</h2>
     ${S.checkout ? mayaReceipt(S.checkout) : '<p class="muted">Use USDC on Ethereum. The seller will receive Zcash.</p>'}
     ${!S.checkout || canRequote(S.checkout) ? `<div class="actions"><button class="button primary" data-quote-zec>${S.address ? 'See payment amount' : 'Connect wallet to continue'}</button></div>` : ''}
   </section>`;
-  if (S.checkout) return `<section class="panel"><h2>Payment details</h2>${swapReceipt(S.checkout)}
+  if (S.checkout) return `<section class="panel checkout-panel"><h2 class="display-heading">Payment details</h2>${swapReceipt(S.checkout)}
     ${S.checkout.status === 'PENDING_DEPOSIT' || terminalSwapStates.includes(S.checkout.status) ? '<div class="actions"><button class="button secondary" data-new-quote>Start a new payment</button></div>' : ''}
   </section>`;
   const tokens = S.tokens.filter(token => Object.hasOwn(paymentNetworks, token.blockchain));
-  return `<section class="panel"><h2>Pay this invoice</h2>
+  return `<section class="panel checkout-panel"><h2 class="display-heading">Pay this invoice</h2>
     <p class="muted">Choose what to pay with to see the exact amount and when to send it.</p>
     ${!tokens.length ? '<div class="notice">Payment options are temporarily unavailable.</div><button class="button secondary" data-refresh>Try again</button>' : `
       <form id="quote-form" class="invoice-meta">
-        <div class="field"><label for="token">Pay with</label><select id="token" name="origin_asset">${tokens.map(token => `<option value="${escape(token.assetId)}" ${token.blockchain === 'eth' && token.symbol === 'USDC' ? 'selected' : ''}>${escape(token.symbol)} · ${paymentNetworks[token.blockchain]}</option>`).join('')}</select></div>
-        <div class="field"><label for="refund">Wallet for refunds</label><input id="refund" name="refund_address" class="mono" value="${escape(S.address || '')}" required aria-describedby="refund-help"><p class="hint" id="refund-help">Use an address on the same network as your payment.</p></div>
-        <button class="button primary full" type="submit" ${S.address ? '' : 'formnovalidate'}>${S.address ? 'See payment amount' : 'Connect wallet to continue'}</button>
+        <div class="form-line"><label for="token">Pay with</label><select id="token" name="origin_asset">${tokens.map(token => `<option value="${escape(token.assetId)}" ${token.blockchain === 'eth' && token.symbol === 'USDC' ? 'selected' : ''}>${escape(token.symbol)} · ${paymentNetworks[token.blockchain]}</option>`).join('')}</select></div>
+        <div class="form-line"><label for="refund">Wallet for refunds<span>Use the same network as your payment</span></label><input id="refund" name="refund_address" value="${escape(S.address || '')}" required></div>
+        <div class="actions"><button class="button primary" type="submit" ${S.address ? '' : 'formnovalidate'}>${S.address ? 'See payment amount' : 'Connect wallet to continue'}</button></div>
       </form>`}
   </section>`;
 }
@@ -746,7 +828,7 @@ document.addEventListener('click', async event => {
     S.mode = button.dataset.mode;
     document.querySelectorAll('[data-mode]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.mode === S.mode)));
     document.getElementById('escrow-fields').hidden = S.mode !== 'escrow';
-    document.querySelector('#create-form button[type="submit"]').textContent = createButtonText();
+    document.querySelector('.create-button-label').textContent = createButtonText();
     return;
   }
   if (button.dataset.copy) {
